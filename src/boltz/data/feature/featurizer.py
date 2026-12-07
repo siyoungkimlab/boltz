@@ -1067,6 +1067,20 @@ def process_ligand_ff_features(
         out[f"{prefix}_ref"] = parent
         out[f"{prefix}_geom"] = geom
 
+    # CMAP: eight atoms per term, the grid origin and the 24x24 grid itself.
+    rows = (getattr(constraints, "gaff_cmap_constraints", None)
+            if constraints is not None else None)
+    if rows is not None and len(rows):
+        out["gaff_cmap_index"] = resolve(rows["atom_idxs"]).T
+        out["gaff_cmap_origin"] = torch.tensor(
+            np.stack([rows["phi_min"], rows["psi_min"]], axis=-1), dtype=torch.float)
+        out["gaff_cmap_energy"] = torch.tensor(
+            rows["energy"].copy(), dtype=torch.float).reshape(-1, 24, 24)
+    else:
+        out["gaff_cmap_index"] = torch.empty((8, 0), dtype=torch.long)
+        out["gaff_cmap_origin"] = torch.empty((0, 2), dtype=torch.float)
+        out["gaff_cmap_energy"] = torch.empty((0, 24, 24), dtype=torch.float)
+
     return out
 
 

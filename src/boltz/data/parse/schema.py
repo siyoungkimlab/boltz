@@ -41,6 +41,7 @@ from boltz.data.types import (
     GAFF14Constraint,
     GAFFAngleConstraint,
     GAFFBondConstraint,
+    GAFFCMAPConstraint,
     GAFFHydrogenConstraint,
     GAFFNonbondedConstraint,
     GAFFTorsionConstraint,
@@ -193,6 +194,8 @@ class ParsedLigandFF:
     pairs14: list = field(default_factory=list)
     nonbonded: list = field(default_factory=list)
     hydrogens: list = field(default_factory=list)
+    #: gaff only: (eight atoms, phi_min, psi_min, 576 energies), radians
+    cmaps: list = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -717,9 +720,10 @@ def compute_ligand_ff_constraints(mol, idx_map, ligand_ff):  # noqa: C901
 
     ``ligand_ff`` is "mmff", "gaff2" or an OpenFF release such as
     "openff-2.2.1". MMFF is typed by RDKit on the spot; GAFF2 and OpenFF are
-    read from the parameter cache that boonza writes, and a cache miss returns
-    None rather than failing the prediction -- warm it where boonza and
-    AmberTools are installed.
+    read from a file given with --ligand_params or from the parameter cache
+    that boonza writes. A ligand with no parameters raises
+    MissingLigandParameters (gaff_params.missing): returning None there is how
+    a gaff2 run once finished with no force field applied at all.
 
     gaff2 and openff-2.2.1 are NOT interchangeable: they key different cache
     entries, which is why the force field has to be chosen before parsing
@@ -758,25 +762,33 @@ def compute_ligand_ff_constraints(mol, idx_map, ligand_ff):  # noqa: C901
     family = "mmff" if ligand_ff == "mmff" else "gaff"
     canon_to_local = None
     if family == "mmff":
-        from boltz.model.potentials.mmff_cache import terms_for
+        from boltz.model.potentials.mmff_params import terms_for
 
         data = terms_for(heavy)
     else:
-        from boltz.model.potentials.gaff_cache import map_to, parameters_for
+        from boltz.model.potentials.gaff_params import (
+            map_to,
+            missing,
+            parameters_for,
+        )
 
         try:
             smiles = Chem.MolToSmiles(heavy)
         except Exception:  # noqa: BLE001
             return None
         # allow_compute=True matches BioEmu2, which parameterizes on the fly
-        # when boonza and AmberTools are importable; gaff_cache already warns
+        # when boonza and AmberTools are importable; gaff_params already warns
         # and returns None when they are not, so an unwarmed cache in an
         # environment without boonza costs the terms, not the prediction.
         data = parameters_for(smiles, allow_compute=True, ligand_ff=ligand_ff)
-        if data is not None:
-            canon_to_local = map_to(heavy, data)
-            if canon_to_local is None:
-                return None
+        if data is None:
+            missing(smiles, ligand_ff)       # raises unless opted out
+            return None
+        canon_to_local = map_to(heavy, data)
+        if canon_to_local is None:
+            missing(smiles, ligand_ff,
+                    "its parameter entry does not match the ligand's atoms and bonds")
+            return None
     if data is None:
         return None
 
@@ -850,6 +862,22 @@ def compute_ligand_ff_constraints(mol, idx_map, ligand_ff):  # noqa: C901
                     (got, deg(float(phi0)), tuple(float(v) for v in fcs))
                 )
 
+    # CMAP: the protein force field's phi/psi surface on each amino acid
+    # matched inside the ligand. Heavy atoms only (N, CA, C), and only the
+    # 24x24 grid of ff19SB: another size is skipped, not misread as one.
+    cmaps = []
+    if family != "mmff":
+        for entry in data.get("cmaps", []) or []:
+            grid = entry.get("energy", [])
+            if int(entry.get("size", 0)) != 24 or len(grid) != 576:
+                continue
+            got = resolve(tuple(entry["atom_idxs"]))
+            if got is None or any(g < 0 for g in got):
+                continue
+            cmaps.append((got, deg(float(entry["phi_min"])),
+                          deg(float(entry["psi_min"])),
+                          tuple(float(v) for v in grid)))
+
     # 1-4 pairs: both force fields store these as pairs with the force field's
     # own scaling already applied.
     pairs14 = []
@@ -905,6 +933,7 @@ def compute_ligand_ff_constraints(mol, idx_map, ligand_ff):  # noqa: C901
         pairs14=pairs14,
         nonbonded=nonbonded,
         hydrogens=hydrogens,
+        cmaps=cmaps,
     )
 
 
@@ -1609,7 +1638,7 @@ def parse_boltz_schema(  # noqa: C901, PLR0915, PLR0912
     planar_ring_6_constraint_data = []
     ligand_ff_data = {k: [] for k in (
         "gaff_bond", "gaff_angle", "gaff_torsion", "gaff_pair14",
-        "gaff_nonbonded", "gaff_hydrogen", "mmff_bond", "mmff_angle",
+        "gaff_nonbonded", "gaff_hydrogen", "gaff_cmap", "mmff_bond", "mmff_angle",
         "mmff_torsion", "mmff_pair14", "mmff_nonbonded", "mmff_hydrogen")}
     # Hydrogen ordinals are per residue; the arrays are global, so each
     # residue's are shifted past the hydrogens already collected.
@@ -1791,6 +1820,10 @@ def parse_boltz_schema(  # noqa: C901, PLR0915, PLR0912
                 for parent, r in ff.hydrogens:
                     ligand_ff_data[f"{ff.family}_hydrogen"].append(
                         (_shift((parent,))[0], r)
+                    )
+                for idxs, phi_min, psi_min, grid in ff.cmaps:
+                    ligand_ff_data["gaff_cmap"].append(
+                        (_shift(idxs), phi_min, psi_min, grid)
                     )
                 ligand_ff_h_offset[ff.family] += len(ff.hydrogens)
 
@@ -2154,6 +2187,8 @@ def parse_boltz_schema(  # noqa: C901, PLR0915, PLR0912
             ligand_ff_data["gaff_nonbonded"], dtype=GAFFNonbondedConstraint),
         "gaff_hydrogen_constraints": np.array(
             ligand_ff_data["gaff_hydrogen"], dtype=GAFFHydrogenConstraint),
+        "gaff_cmap_constraints": np.array(
+            ligand_ff_data["gaff_cmap"], dtype=GAFFCMAPConstraint),
         "mmff_bond_constraints": np.array(
             ligand_ff_data["mmff_bond"], dtype=MMFFBondConstraint),
         "mmff_angle_constraints": np.array(

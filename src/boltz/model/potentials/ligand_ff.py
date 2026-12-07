@@ -18,6 +18,7 @@ the weights in ``LIGAND_STEER_*``.
 """
 
 import logging
+import functools
 import math
 from typing import Optional
 
@@ -690,6 +691,90 @@ class GAFFTorsionPotential(AutogradGradientMixin, HydrogenMixin, Potential):
         return energy.sum(dim=-1)
 
 
+@functools.lru_cache(maxsize=8)
+def _periodic_spline_derivative(size: int) -> torch.Tensor:
+    """[size, size] matrix taking the node values of a periodic function on a
+    uniform grid to the first derivative of its periodic cubic spline at the
+    nodes, per grid step. The spline is the one OpenMM's CMAPTorsionForce fits
+    along each axis of a CMAP, so the bicubic surface built from these
+    derivatives is OpenMM's."""
+    eye = torch.eye(size, dtype=torch.float64)
+    nxt = torch.roll(eye, 1, dims=1)             # (nxt @ y)[i] = y[i + 1]
+    second = torch.linalg.solve(4 * eye + nxt + nxt.T, 6 * (nxt - 2 * eye + nxt.T))
+    return (nxt - eye) - (2 * eye + nxt) @ second / 6
+
+
+def _cmap_bicubic(grids, i0, j0, fu, fv):
+    """Bicubic energy of each CMAP term at grid cell (i0, j0), fraction (fu, fv).
+
+    grids [P, size, size] indexed [i_phi, j_psi]; i0, j0, fu, fv [..., P].
+    Each cell is the bicubic Hermite patch through the node values, the two
+    first derivatives and the cross derivative of the periodic cubic splines,
+    so energy and force are both continuous across cells.
+    """
+    size = grids.shape[-1]
+    d = _periodic_spline_derivative(size).to(device=grids.device, dtype=grids.dtype)
+    gx = torch.einsum("ab,pbj->paj", d, grids)       # d/d(phi step)
+    gy = torch.einsum("ab,pib->pia", d, grids)       # d/d(psi step)
+    gxy = torch.einsum("ab,pib->pia", d, gx)
+    term = torch.arange(grids.shape[0], device=grids.device)
+    i1 = (i0 + 1) % size
+    j1 = (j0 + 1) % size
+
+    def basis(t):
+        t2, t3 = t * t, t * t * t
+        # value at 0, value at 1, slope at 0, slope at 1
+        return (2 * t3 - 3 * t2 + 1, 3 * t2 - 2 * t3, t3 - 2 * t2 + t, t3 - t2)
+
+    au = basis(fu)
+    av = basis(fv)
+    energy = 0.0
+    for a, i in enumerate((i0, i1)):
+        for b, j in enumerate((j0, j1)):
+            energy = energy + (
+                grids[term, i, j] * au[a] * av[b]
+                + gx[term, i, j] * au[2 + a] * av[b]
+                + gy[term, i, j] * au[a] * av[2 + b]
+                + gxy[term, i, j] * au[2 + a] * av[2 + b]
+            )
+    return energy
+
+
+class GAFFCMAPPotential(AutogradGradientMixin, Potential):
+    """The protein force field's backbone CMAP (ff19SB), as a steering term.
+
+    Each term names eight atoms, the phi quadruple then the psi quadruple, of
+    an amino acid matched inside a ligand (boonza's pseudopeptide matching).
+    The surface is a square grid over both angles, [i_phi, j_psi] from the
+    stored origin, periodic in both angles and read by bicubic interpolation
+    (_cmap_bicubic), which is OpenMM's CMAPTorsionForce surface: energy and
+    force are continuous. The same form as BioEmu2's GAFFCMAPPotential. Heavy
+    atoms only, so no hydrogens are placed.
+    """
+
+    def compute(self, coords, feats, parameters=None):
+        index = feats["gaff_cmap_index"][0]          # [8, P]
+        if index.shape[-1] == 0:
+            return _connected_zero(coords)
+        grids = feats["gaff_cmap_energy"][0]         # [P, size, size]
+        origin = feats["gaff_cmap_origin"][0]        # [P, 2], radians
+
+        phi = _dihedral_value(coords, index[0:4])    # [B, P]
+        psi = _dihedral_value(coords, index[4:8])
+
+        size = grids.shape[-1]
+        spacing = 2.0 * math.pi / size
+        u = (phi - origin[:, 0]) / spacing
+        v = (psi - origin[:, 1]) / spacing
+        u0 = torch.floor(u)
+        v0 = torch.floor(v)
+        fu = u - u0
+        fv = v - v0
+        i0 = u0.long() % size
+        j0 = v0.long() % size
+        return _cmap_bicubic(grids, i0, j0, fu, fv).sum(dim=-1)
+
+
 class GAFF14Potential(AutogradGradientMixin, HydrogenMixin, Potential):
     """The 1-4 nonbonded pairs, with a bounded repulsion.
 
@@ -1277,6 +1362,7 @@ def get_ligand_potentials(
     torsion: bool = True,
     pairs14: bool = True,
     nonbonded: bool = True,
+    cmap: bool = False,
     hydrogen: bool = True,
     physicality: bool = True,
     drop_overriding: str = "bond_angle",
@@ -1285,6 +1371,7 @@ def get_ligand_potentials(
     torsion_weight: Optional[float] = None,
     pair14_weight: Optional[float] = None,
     nonbonded_weight: Optional[float] = None,
+    cmap_weight: Optional[float] = None,
     bond_cutoff: float = LIGAND_STEER_BOND_CUTOFF,
     angle_cutoff: Optional[float] = None,
     bond_uniform_k: Optional[bool] = None,
@@ -1400,6 +1487,20 @@ def get_ligand_potentials(
         cls = MMFFTorsionPotential if is_mmff else GAFFTorsionPotential
         extra.append(
             cls(use_hydrogens=hydrogen, parameters=params(torsion_weight))
+        )
+    if cmap:
+        # Off unless asked for (-P cmap=1). A protein force-field term: it
+        # exists only where an amino acid was matched inside the ligand, and
+        # MMFF has none. In the force field it is on the torsions' energy
+        # scale, so it takes their weight unless given its own.
+        if is_mmff:
+            raise ValueError(
+                "cmap is a protein force-field term, carried by the gaff2 and "
+                "openff presets only; MMFF has none"
+            )
+        extra.append(
+            GAFFCMAPPotential(parameters=params(
+                torsion_weight if cmap_weight is None else cmap_weight))
         )
 
     _apply_t_on(extra, t_on, nonbonded_t_on, guidance_ramp)

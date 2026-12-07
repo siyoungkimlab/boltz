@@ -207,10 +207,24 @@ _SAMPLER_OVERRIDE_TYPES = {
     "langevin_anneal": bool,
 }
 
+def _ligand_params_env(paths) -> None:
+    """--ligand_params: hand the files to gaff_params through the environment,
+    which the preprocessing workers inherit."""
+    if paths:
+        os.environ["LIGAND_FF_PARAMS"] = os.pathsep.join(
+            os.path.abspath(p) for p in paths)
+
+
+def _allow_missing_env(value) -> None:
+    """--allow_missing_ligand_params: see gaff_params.missing."""
+    if value:
+        os.environ["LIGAND_FF_ALLOW_MISSING"] = "1"
+
+
 #: -P switches, which turn one force-field term (or the physicality set) on or off.
 _POTENTIAL_SWITCHES = (
     "bond", "angle", "torsion", "pairs14", "nonbonded", "hydrogen",
-    "physicality",
+    "physicality", "cmap",
 )
 
 #: -F parameters, passed through to get_ligand_potentials.
@@ -222,6 +236,7 @@ _POTENTIAL_PARAM_TYPES = {
     "torsion_weight": float,
     "pair14_weight": float,
     "nonbonded_weight": float,
+    "cmap_weight": float,
     "bond_cutoff": float,
     "angle_cutoff": float,
     "dielectric": float,
@@ -958,6 +973,12 @@ def process_input(  # noqa: C901, PLR0912, PLR0915, D103
             )
 
     except Exception as e:  # noqa: BLE001
+        from boltz.model.potentials.gaff_params import LigandParameterError
+
+        if isinstance(e, LigandParameterError):
+            # Not an input to skip: the force field the user asked for cannot
+            # be applied, and a run that carried on would look steered.
+            raise
         import traceback
 
         traceback.print_exc()
@@ -1358,6 +1379,25 @@ def cli() -> None:
     help="Turn one force-field term on or off, repeatable: bond, angle, "
          "torsion, pairs14, nonbonded, hydrogen, physicality, drop_overriding. "
          "e.g. -P nonbonded=0 -P physicality=0",
+)
+@click.option(
+    "--ligand_params",
+    multiple=True,
+    type=click.Path(exists=True),
+    expose_value=False,
+    callback=lambda ctx, param, value: _ligand_params_env(value),
+    help="A ligand parameter file for the gaff2 / openff samplers, or a "
+         "directory of them; repeatable. Written where boonza and AmberTools "
+         "are installed with: python gaff_params.py --ligand-ff FF --out FILE "
+         "SMILES. Read before the parameter cache.",
+)
+@click.option(
+    "--allow_missing_ligand_params",
+    is_flag=True,
+    expose_value=False,
+    callback=lambda ctx, param, value: _allow_missing_env(value),
+    help="Let a ligand that has no gaff2 / openff parameters run unsteered, "
+         "with a warning. Without this flag it is an error.",
 )
 @click.option(
     "-F",

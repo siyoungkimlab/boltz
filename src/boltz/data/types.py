@@ -703,6 +703,17 @@ GAFFHydrogenConstraint = [
     ("r", np.dtype("f4")),
 ]
 
+#: One CMAP of the protein force field (ff19SB), on an amino acid matched
+#: inside a ligand: the phi quadruple then the psi quadruple, the grid origin
+#: in radians, and the 24x24 grid in kcal/mol, flattened [i_phi, j_psi]
+#: row-major (15 degree spacing).
+GAFFCMAPConstraint = [
+    ("atom_idxs", np.dtype("8i4")),
+    ("phi_min", np.dtype("f4")),
+    ("psi_min", np.dtype("f4")),
+    ("energy", np.dtype("576f4")),
+]
+
 #: MMFF bond: equilibrium length and 143.9325/2 * kb in kcal/mol/A^2
 #: (~306 for an sp3 C-C), not normalized.
 MMFFBondConstraint = [
@@ -761,6 +772,7 @@ class ResidueConstraints(NumpySerializable):
     gaff_pair14_constraints: Optional[np.ndarray] = None
     gaff_nonbonded_constraints: Optional[np.ndarray] = None
     gaff_hydrogen_constraints: Optional[np.ndarray] = None
+    gaff_cmap_constraints: Optional[np.ndarray] = None
     mmff_bond_constraints: Optional[np.ndarray] = None
     mmff_angle_constraints: Optional[np.ndarray] = None
     mmff_pair14_constraints: Optional[np.ndarray] = None
