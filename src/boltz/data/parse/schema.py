@@ -1541,7 +1541,9 @@ def parse_boltz_schema(  # noqa: C901, PLR0915, PLR0912
             # Convert sequence to tokens. A label passes through as itself:
             # parse_polymer finds it in nc_residues.
             seq = [
-                unit if unit in nc_residues else token_map.get(unit, unk_token)
+                unit
+                if unit in nc_residues or unit in noncanonical.CAP_CODES
+                else token_map.get(unit, unk_token)
                 for unit in units
             ]
 

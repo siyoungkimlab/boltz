@@ -223,6 +223,32 @@ BUILTIN_RESIDUES.update(
     }
 )
 
+#: Terminal caps, written in a sequence as ``[ACE]`` and ``[NME]``. These are
+#: CCD components, not SMILES: the CCD has them, with the atom names and the
+#: leaving-atom flags a cap needs, so there is nothing to infer and nothing to
+#: build. The value is the CCD code the label resolves to.
+#:
+#: ``NHE`` is here as an alias because Amber and boonza both call the amide cap
+#: that, while the CCD's NHE is an unrelated sulfonamide of thirty atoms and the
+#: cap is ``NH2``. Taking the name at face value would quietly put the wrong
+#: molecule on the end of the chain.
+#:
+#: Caps are **bracketed only**. ``ACE`` and ``NME`` are three perfectly good
+#: amino acids spelled in a row, so reading them inline would turn
+#: Ala-Cys-Glu into an acetyl group in any sequence that happened to contain
+#: it. :data:`BUILTIN_RESIDUES` is matched inline because ``pS`` and ``dL``
+#: cannot be mistaken for residues, a lower-case letter being no amino acid.
+BUILTIN_CAPS: dict[str, str] = {
+    "ACE": "ACE",   # acetyl, on the N terminus
+    "FOR": "FOR",   # formyl, on the N terminus
+    "NME": "NME",   # N-methylamide, on the C terminus
+    "NH2": "NH2",   # amide, on the C terminus
+    "NHE": "NH2",   # what Amber and boonza call NH2
+}
+
+#: The CCD codes caps resolve to, which a sequence carries as residue names.
+CAP_CODES: frozenset = frozenset(BUILTIN_CAPS.values())
+
 #: A label in a sequence: ``X1`` as the user writes it, or ``[X1]`` when the
 #: name needs delimiting. Plain single letters are everything else.
 _UNIT_RE = re.compile(r"\[([A-Za-z][A-Za-z0-9_]*)\]|([A-Za-z][0-9]+)|([A-Za-z])")
@@ -753,12 +779,16 @@ def build(label: str, spec: dict | str) -> NonCanonicalResidue:
     )
 
 
-def split_sequence(raw_sequence: str, labels: set[str]) -> list[str]:
+def split_sequence(
+    raw_sequence: str, labels: set[str], bracket_only: set[str] | None = None
+) -> list[str]:
     """Split a sequence into one unit per residue.
 
     A unit is a single letter, or one of ``labels`` written as ``X1`` or
     ``[X1]``. Both spellings are accepted so that a sequence reads the way the
-    user wrote it either way.
+    user wrote it either way -- except for ``bracket_only`` names, which are
+    read only in brackets because they would otherwise swallow ordinary
+    residues: see :data:`BUILTIN_CAPS`.
     """
     # Longest first, so a label that starts with another label still reads as
     # itself. Matched case-sensitively and before anything else: this is what
@@ -766,7 +796,7 @@ def split_sequence(raw_sequence: str, labels: set[str]) -> list[str]:
     # (a letter then digits) would read them as two residues. A lower-case
     # letter is never an amino acid, so there is nothing for them to collide
     # with -- "pS" cannot be read as proline then serine.
-    known = sorted(labels, key=len, reverse=True)
+    known = sorted(labels - (bracket_only or set()), key=len, reverse=True)
 
     units: list[str] = []
     position = 0
@@ -823,7 +853,7 @@ def mentions_label(raw_sequence: str) -> bool:
     """
     return "[" in raw_sequence or any(
         label in raw_sequence for label in BUILTIN_RESIDUES
-    )
+    )  # caps are bracketed, so the first test finds them
 
 
 def resolve(
@@ -836,7 +866,8 @@ def resolve(
     1. inline labels, ``sequence: THISIX1SEQ`` with ``noncanonical: {X1: ...}``
     2. bracketed labels, ``sequence: THISI[X1]SEQ``, and the built-in names of
        :data:`BUILTIN_RESIDUES` either way: ``sequence: THISIpYSEQ`` needs no
-       ``noncanonical`` block at all
+       ``noncanonical`` block at all. Terminal caps are bracketed names too:
+       ``sequence: [ACE]THISSEQ[NME]``, see :data:`BUILTIN_CAPS`
     3. positions, ``noncanonical: [{position: 6, smiles: ...}]``, which needs no
        label in the sequence at all and replaces whatever letter is there
 
@@ -885,12 +916,19 @@ def resolve(
     # declared label of the same name wins: overriding pY with another
     # protonation state is one entry under 'noncanonical'.
     units = split_sequence(
-        raw_sequence, set(residues) | set(BUILTIN_RESIDUES)
+        raw_sequence,
+        set(residues) | set(BUILTIN_RESIDUES) | set(BUILTIN_CAPS),
+        bracket_only=set(BUILTIN_CAPS) - set(residues),
     )
     for unit in units:
         if unit in residues or unit not in BUILTIN_RESIDUES:
             continue
         residues[unit] = build(unit, dict(BUILTIN_RESIDUES[unit]))
+
+    # A cap becomes its CCD code, which parse_polymer loads the way it loads
+    # any name that is not a standard residue. Nothing is built for it here:
+    # the component carries its own atoms, names and leaving-atom flags.
+    units = [BUILTIN_CAPS.get(u, u) if u not in residues else u for u in units]
 
     # Positional entries replace the residue at that position. They are applied
     # after the split so that a position counts residues, as the user sees them,
@@ -910,10 +948,20 @@ def resolve(
         residues[label] = build(label, entry)
         units[index] = label
 
+    # A cap is X to the alignment: it occupies a residue position, as it does in
+    # the structure, and has no amino acid to be aligned as.
     msa_sequence = "".join(
-        residues[unit].parent_letter if unit in residues else unit for unit in units
+        residues[unit].parent_letter
+        if unit in residues
+        else "X"
+        if unit in CAP_CODES
+        else unit
+        for unit in units
     )
-    unknown = {u for u in units if u not in residues and u not in token_map}
+    unknown = {
+        u for u in units
+        if u not in residues and u not in CAP_CODES and u not in token_map
+    }
     if unknown:
         logger.warning(
             "sequence holds letters that are not amino acids and not labels: %s",
