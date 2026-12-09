@@ -86,6 +86,38 @@ _UNIT_RE = re.compile(r"\[([A-Za-z][A-Za-z0-9_]*)\]|([A-Za-z][0-9]+)|([A-Za-z])"
 
 _MORGAN = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
 
+#: Containment is only evidence if the match respects rings. A plain molecule
+#: used as a substructure query matches far too loosely for this purpose: an
+#: aliphatic query carbon matches an aromatic one, so leucine's side chain
+#: embeds into a benzene ring and 3-cyclohexylalanine comes out an isoleucine.
+#: adjustRingChain adds a ring/chain constraint to every query atom, so an
+#: acyclic side chain can no longer be found inside a ring.
+_RING_AWARE = Chem.AdjustQueryParameters.NoAdjustments()
+_RING_AWARE.adjustRingChain = True
+
+#: A canonical side chain this small is contained in every residue that has one
+#: -- alanine's is a single carbon -- so its containment says nothing, and left
+#: in it wins every comparison by default: 3-pyridylalanine came out an alanine
+#: while phenylalanine sat at 0.48 similarity, unused.
+MIN_CONTAINMENT_ATOMS = 2
+
+#: Below this similarity, with nothing contained, the ranking is noise and the
+#: parent is a coin toss dressed up as a measurement: 3-cyclohexylalanine, a
+#: pure hydrocarbon, comes out an aspartate at 0.20 with isoleucine fourth. A
+#: wrong parent is not a visible failure -- it silently types the residue and
+#: picks the MSA column the whole chain is aligned against -- so this refuses
+#: instead, and says what to write. Residues that really do resemble a
+#: canonical clear it easily: the pyridylalanines sit at 0.38-0.50.
+MIN_SIMILARITY = 0.3
+
+
+def _ring_aware_query(frag: Chem.Mol) -> Chem.Mol:
+    """``frag`` as a substructure query that cannot cross the ring/chain line."""
+    try:
+        return Chem.AdjustQueryProperties(frag, _RING_AWARE)
+    except Exception:  # noqa: BLE001 - older RDKit; loose matching is the cost
+        return frag
+
 
 class NonCanonicalError(ValueError):
     """A non-canonical residue specification that cannot be used."""
@@ -267,7 +299,12 @@ def _canonical_side_chains() -> dict:
             )
             if frag is None:  # glycine
                 continue
-            cache[letter] = (frag, heavy, ring_to_n, _MORGAN.GetFingerprint(frag))
+            cache[letter] = (
+                _ring_aware_query(frag),
+                heavy,
+                ring_to_n,
+                _MORGAN.GetFingerprint(frag),
+            )
         _CANONICAL_CACHE = cache
     return _CANONICAL_CACHE
 
@@ -286,11 +323,20 @@ def closest_amino_acid(
     this wrong: small side chains all score about 0.25 against each other, and
     phosphoserine comes out an aspartate.
 
+    Containment is deliberately narrow, because a loose reading of it is worse
+    than none: it has to respect rings (see ``_RING_AWARE``) and it ignores side
+    chains of fewer than ``MIN_CONTAINMENT_ATOMS`` atoms, since alanine's single
+    carbon sits inside every side chain there is. A ring-swapped residue -- a
+    pyridine where a canonical has a benzene -- is contained in nothing, and is
+    settled on similarity instead, which puts 3-pyridylalanine at phenylalanine
+    where containment alone put it at alanine.
+
     Proline competes only when the query also closes a ring onto the backbone
     nitrogen. Its side chain is otherwise a bare propyl, which would swallow
     every unbranched aliphatic residue.
 
-    Returns (letter, tanimoto, ranking, basis).
+    Returns (letter, tanimoto, ranking, basis), and raises rather than name a
+    parent it cannot justify: see ``MIN_SIMILARITY``.
     """
     frag, heavy, ring_to_n = _side_chain(mol, bb)
     if frag is None:
@@ -303,7 +349,9 @@ def closest_amino_acid(
     ):
         if ref_ring != ring_to_n:
             continue
-        contained = bool(frag.GetSubstructMatch(ref_frag))
+        contained = ref_heavy >= MIN_CONTAINMENT_ATOMS and bool(
+            frag.GetSubstructMatch(ref_frag)
+        )
         tanimoto = DataStructs.TanimotoSimilarity(query_fp, ref_fp)
         scored.append((letter, contained, ref_heavy, tanimoto, abs(heavy - ref_heavy)))
 
@@ -323,6 +371,16 @@ def closest_amino_acid(
     )
     ranking = [(letter, round(t, 3)) for letter, _, _, t, _ in scored]
     best = scored[0]
+    if not best[1] and best[3] < MIN_SIMILARITY:
+        shown = ", ".join(f"{letter} {value:.2f}" for letter, value in ranking[:3])
+        msg = (
+            f"cannot tell which amino acid this residue is a version of: its "
+            f"side chain contains no canonical side chain, and the closest by "
+            f"similarity is only {best[3]:.2f} ({shown}), which is noise. Give "
+            f"the parent explicitly, as 'parent: L' beside the smiles, choosing "
+            f"the residue whose role in a sequence this one plays."
+        )
+        raise NonCanonicalError(msg)
     basis = (
         f"its side chain contains {best[0]}'s"
         if best[1]
