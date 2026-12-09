@@ -152,9 +152,14 @@ def _dihedral_value(coords: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
 #: angle of a two-coordinate parent (hydroxyl, thiol), by atomic number.
 _H_TET = math.radians(109.4712)
 _H_TRI = math.radians(120.0)
-_H_BENT = {8: math.radians(108.5), 16: math.radians(96.0)}
-#: Rotations tried for a rotatable hydrogen (OH, SH), as the dihedral H-P-B-D in
-#: degrees, by the coordination of B (the atom the O or S is bonded to,
+#: Bend angle of a hydrogen on a two-coordinate heavy atom, by element:
+#: C-O-H in an alcohol, C-S-H in a thiol, and C=N-H on an imine or a
+#: neutral amidine/guanidine (arginine written uncharged).  The nitrogen
+#: value is what ff19SB and OpenFF give those hydrogens: 107.4 and 109.1
+#: degrees for semaglutide's two arginines.
+_H_BENT = {7: math.radians(108.0), 8: math.radians(108.5), 16: math.radians(96.0)}
+#: Rotations tried for a rotatable hydrogen (OH, SH, =NH), as the dihedral H-P-B-D in
+#: degrees, by the coordination of B (the atom the O, S or N is bonded to,
 #: hydrogens included). On a trigonal B (phenol, enol) the minima are in the
 #: plane; on a tetrahedral one (an alcohol) they are staggered.
 _H_ROTAMERS_BY_COORD = {3: (0.0, 180.0), 4: (60.0, 180.0, 300.0)}
@@ -177,7 +182,7 @@ def _hydrogen_plan(parent, bonds, element):
       1 heavy, 4-coordinate (CH3, NH3+)  term: staggered, dihedral 180 / +60 / -60
       1 heavy, 3-coordinate (NH2, =CH2)  term: planar, dihedral 0 / 180
       1 heavy, 2-coordinate sp C (#CH)   linear: along the B->P axis
-      1 heavy, 2-coordinate (OH, SH)     rotor: lowest-energy rotamer
+      1 heavy, 2-coordinate (OH, SH, =NH) rotor: lowest-energy rotamer
 
     Dihedrals are H-P-B-D with B the parent's heavy neighbour and D a heavy
     neighbour of B. A hydrogen no rule covers raises: there is no fallback,
@@ -240,8 +245,15 @@ def _hydrogen_plan(parent, bonds, element):
             uncovered += ks
     if uncovered:
         raise NotImplementedError(
-            f"no placement rule for hydrogens {sorted(uncovered)} (parents "
-            f"{sorted({parent[k] for k in uncovered})})"
+            f"no placement rule for hydrogens {sorted(uncovered)}: "
+            + "; ".join(
+                f"atom {q} (Z={element[q] if q < len(element) else '?'}, "
+                f"{len(nb.get(q, ()))} heavy {sorted(nb.get(q, ()))}, "
+                f"{len(hs.get(q, ()))} H, "
+                f"coord {len(nb.get(q, ())) + len(hs.get(q, ()))}, second shell "
+                f"{sorted({x for b in nb.get(q, ()) for x in nb.get(b, ()) if x != q})})"
+                for q in sorted({parent[k] for k in uncovered})
+            )
         )
     return plan
 
@@ -1235,7 +1247,7 @@ LIGAND_PRESET_DROP = (
 )
 
 #: Which preset names select which force field.
-GAFF_PRESETS = ("gaff2", "openff-2.2.1", "openff-2.1.0", "openff-2.0.0")
+GAFF_PRESETS = ("gaff2", "openff-2.3.0", "openff-2.2.1", "openff-2.1.0", "openff-2.0.0")
 MMFF_PRESETS = ("mmff",)
 LIGAND_PRESETS = (*GAFF_PRESETS, *MMFF_PRESETS)
 
