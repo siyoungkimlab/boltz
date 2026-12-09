@@ -1429,9 +1429,10 @@ def cli() -> None:
          "...) is tokenized: 'residue' is one token for the residue, typed as "
          "the canonical amino acid it is a version of, and 'atom' is one token "
          "per atom, each typed the same way, which ungroups the residue for the "
-         "trunk. The default is whatever the model already does for a modified "
-         "residue -- residue for Boltz-2, atom for Boltz-1 -- so leaving this "
-         "alone changes nothing. The atoms themselves are the same either way.",
+         "trunk. Default residue, on both models, so one input is tokenized "
+         "alike whichever runs it. The atoms themselves are the same either "
+         "way. This does not touch a CCD 'modifications' entry, which keeps "
+         "whatever its model always did with it.",
 )
 @click.option(
     "--allow_missing_ligand_params",

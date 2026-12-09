@@ -316,7 +316,10 @@ def tokenize_structure(  # noqa: C901, PLR0915
                 # was left as the protein UNK falls back to its own polymer's
                 # unknown token, which is what DNA and RNA modifications need.
                 res_type = res["res_type"]
-                if res_type == const.unk_token_ids["PROTEIN"]:
+                # A parent is what marks a residue as one given as SMILES; a
+                # CCD modification and a ligand both arrive as the protein UNK.
+                has_parent = res_type != const.unk_token_ids["PROTEIN"]
+                if not has_parent:
                     res_type = get_unk_token(chain)
 
                 # --noncanonical-tokens atom: ungroup the residue, one token per
@@ -326,7 +329,7 @@ def tokenize_structure(  # noqa: C901, PLR0915
                 # representations the trunk builds for the residue, and with it
                 # how much the model can say about one atom rather than the
                 # residue as a whole. See noncanonical.TOKEN_MODES.
-                if noncanonical.token_mode("residue") == "atom":
+                if has_parent and noncanonical.token_mode("residue") == "atom":
                     atom_data = struct.atoms[atom_start:atom_end]
                     atom_coords = struct.coords[
                         offset + atom_start : offset + atom_end

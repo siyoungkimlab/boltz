@@ -2,7 +2,9 @@
 
 A residue the user spells ``X1``, ``X2``, ... in a protein sequence and defines
 by SMILES: a post-translational modification, or a peptidomimetic unit, that has
-no CCD code. Boltz asks three things of an in-chain residue that a CCD component
+no CCD code. The commonest of them have names already -- ``pS``, ``pT``, ``pY``
+and the D-amino acids ``dA`` ... ``dY``, see :data:`BUILTIN_RESIDUES` -- and need
+no SMILES written out. Boltz asks three things of an in-chain residue that a CCD component
 gives for free, and this module supplies them:
 
 * **Atoms named and ordered so the tokenizer finds the backbone frame.**
@@ -54,31 +56,172 @@ logger = logging.getLogger(__name__)
 #: peptide bond, as a neutral acid or a carboxylate.
 BACKBONE_SMARTS = "[NX3;!$([NX3]=*)][CX4][CX3](=[OX1])[OX2,OX1-]"
 
-#: The 20 canonical amino acids as free acids, L where chiral. Only the side
-#: chains are used, cut out with ``find_backbone`` so the query and the
-#: reference are treated identically.
+#: The 20 canonical amino acids as free acids, in their L configuration. Only
+#: the side chains are used for inference, cut out with ``find_backbone`` so the
+#: query and the reference are treated identically -- but the configuration has
+#: to be right regardless, because the D-amino acids of
+#: :data:`BUILTIN_RESIDUES` are generated from these by mirroring, and a
+#: mirrored D entry is an L residue.
+#:
+#: Written uniformly as ``N[C@@H](<side chain>)C(=O)O``, which is the L
+#: configuration throughout. It is worth knowing why that is not the same as
+#: "CA is S": CIP labels follow substituent priority, so L-cysteine is (R) while
+#: every other L-amino acid is (S), its sulfur outranking the carboxyl. Hand-
+#: written SMILES got this wrong here before -- entries spelled side-chain-first,
+#: such as ``C[C@@H](N)C(=O)O`` for alanine, are the D form -- and nothing
+#: noticed until the D-amino acids were generated and their alpha carbons came
+#: out S. :func:`_check_canonical_configurations` is the guard that now does.
 CANONICAL_AA: dict[str, str] = {
     "G": "NCC(=O)O",
-    "A": "C[C@@H](N)C(=O)O",
-    "V": "CC(C)[C@@H](N)C(=O)O",
-    "L": "CC(C)C[C@@H](N)C(=O)O",
-    "I": "CC[C@H](C)[C@@H](N)C(=O)O",
+    "A": "N[C@@H](C)C(=O)O",
+    "V": "N[C@@H](C(C)C)C(=O)O",
+    "L": "N[C@@H](CC(C)C)C(=O)O",
+    "I": "N[C@@H]([C@@H](C)CC)C(=O)O",
     "P": "OC(=O)[C@@H]1CCCN1",
     "F": "N[C@@H](Cc1ccccc1)C(=O)O",
     "Y": "N[C@@H](Cc1ccc(O)cc1)C(=O)O",
     "W": "N[C@@H](Cc1c[nH]c2ccccc12)C(=O)O",
     "S": "N[C@@H](CO)C(=O)O",
-    "T": "C[C@@H](O)[C@@H](N)C(=O)O",
+    "T": "N[C@@H]([C@@H](C)O)C(=O)O",
     "C": "N[C@@H](CS)C(=O)O",
-    "M": "CSCC[C@@H](N)C(=O)O",
-    "N": "NC(=O)C[C@@H](N)C(=O)O",
-    "Q": "NC(=O)CC[C@@H](N)C(=O)O",
-    "D": "OC(=O)C[C@@H](N)C(=O)O",
-    "E": "OC(=O)CC[C@@H](N)C(=O)O",
-    "K": "NCCCC[C@@H](N)C(=O)O",
-    "R": "N=C(N)NCCC[C@@H](N)C(=O)O",
+    "M": "N[C@@H](CCSC)C(=O)O",
+    "N": "N[C@@H](CC(N)=O)C(=O)O",
+    "Q": "N[C@@H](CCC(N)=O)C(=O)O",
+    "D": "N[C@@H](CC(=O)O)C(=O)O",
+    "E": "N[C@@H](CCC(=O)O)C(=O)O",
+    "K": "N[C@@H](CCCCN)C(=O)O",
+    "R": "N[C@@H](CCCNC(N)=N)C(=O)O",
     "H": "N[C@@H](Cc1c[nH]cn1)C(=O)O",
 }
+
+#: The CIP label expected at the alpha carbon of each L-amino acid. S for all
+#: but cysteine, whose sulfur outranks the carboxyl; glycine has no centre.
+#: Threonine and isoleucine carry a second centre as well, (3R) and (3S).
+_EXPECTED_CA = {letter: "S" for letter in CANONICAL_AA}
+_EXPECTED_CA["C"] = "R"
+del _EXPECTED_CA["G"]
+_EXPECTED_SECOND = {"T": "R", "I": "S"}
+
+
+def _check_canonical_configurations() -> None:
+    """Assert that every entry of :data:`CANONICAL_AA` really is the L form.
+
+    Cheap, and it runs before anything can use the table, because the cost of
+    the table being wrong is silent: the side-chain inference is topological and
+    would not notice, while every generated D-amino acid would be an L residue
+    wearing a D label, guided by a chiral constraint pointing the wrong way.
+    """
+    for letter, smiles in CANONICAL_AA.items():
+        mol = Chem.MolFromSmiles(smiles)
+        if mol is None:
+            msg = f"canonical amino acid {letter} does not parse: {smiles!r}"
+            raise NonCanonicalError(msg)
+        Chem.AssignStereochemistry(
+            mol, cleanIt=True, force=True, flagPossibleStereoCenters=True
+        )
+        centres = dict(Chem.FindMolChiralCenters(mol, includeUnassigned=False))
+        ca = find_backbone(mol, f"canonical {letter}").ca
+        want = _EXPECTED_CA.get(letter)
+        if want is None:
+            if centres:
+                msg = f"canonical {letter} should have no stereocentre, has {centres}"
+                raise NonCanonicalError(msg)
+            continue
+        if centres.get(ca) != want:
+            msg = (
+                f"canonical {letter} is not the L form: its alpha carbon is "
+                f"{centres.get(ca)}, expected {want} ({smiles!r})"
+            )
+            raise NonCanonicalError(msg)
+        second = _EXPECTED_SECOND.get(letter)
+        if second is not None:
+            others = [lab for idx, lab in centres.items() if idx != ca]
+            if others != [second]:
+                msg = (
+                    f"canonical {letter} should have a second centre {second}, "
+                    f"found {others} ({smiles!r})"
+                )
+                raise NonCanonicalError(msg)
+
+
+#: Residues common enough to be worth a name, usable with no SMILES written
+#: out: ``pS``, ``pT``, ``pY`` in a sequence, bracketed or not, alongside the
+#: D-amino acids added below.
+#:
+#: The phosphate is written as the **dianion**, which is what a phosphomonoester
+#: is at physiological pH: pKa2 is about 6.0-6.5 for phosphoserine and
+#: phosphothreonine and about 5.7 for phosphotyrosine, so at 7.4 the -2 form
+#: dominates and the neutral acid is a vanishing fraction. These are formal
+#: charges on the oxygens, so they reach ``ParsedAtom.charge``, and from the
+#: reference molecule they reach the model's own ``ref_charge`` atom feature,
+#: which featurizerv2 reads off the molecule by atom name.
+#:
+#: The backbone is written neutral, as the free amino acid, because both of its
+#: ends are consumed when the residue enters the chain: the hydroxyl leaves and
+#: the nitrogen takes a peptide bond, so neither carries a terminal charge. The
+#: molecule's net charge is therefore -2, the residue's own.
+#:
+#: Each states its parent rather than inferring it: a phosphoserine is a serine
+#: to an alignment, and that is knowledge, not a measurement. Declaring the same
+#: label under ``noncanonical`` overrides the entry, so a different protonation
+#: state is one line away.
+BUILTIN_RESIDUES: dict[str, dict[str, str]] = {
+    "pS": {
+        "smiles": "N[C@@H](COP(=O)([O-])[O-])C(=O)O",
+        "parent": "S",
+    },
+    "pT": {
+        "smiles": "C[C@@H](OP(=O)([O-])[O-])[C@@H](N)C(=O)O",
+        "parent": "T",
+    },
+    "pY": {
+        "smiles": "N[C@@H](Cc1ccc(OP(=O)([O-])[O-])cc1)C(=O)O",
+        "parent": "Y",
+    },
+}
+
+
+def _mirror_smiles(smiles: str) -> Optional[str]:
+    """``smiles`` with every tetrahedral centre inverted, or None if it has none.
+
+    A D-amino acid is the enantiomer of the L one, so every centre flips, not
+    only the alpha carbon. That distinction is the whole point for the two
+    residues with a second centre: D-threonine is (2R,3S) and D-isoleucine
+    (2R,3S), the mirror images, whereas inverting CA alone would give
+    D-allo-threonine and D-allo-isoleucine, different compounds. Glycine has no
+    centre and no D form, and is the one canonical residue absent here.
+    """
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:  # pragma: no cover - the table is ours
+        return None
+    flips = {
+        Chem.ChiralType.CHI_TETRAHEDRAL_CW: Chem.ChiralType.CHI_TETRAHEDRAL_CCW,
+        Chem.ChiralType.CHI_TETRAHEDRAL_CCW: Chem.ChiralType.CHI_TETRAHEDRAL_CW,
+    }
+    flipped = 0
+    for atom in mol.GetAtoms():
+        new_tag = flips.get(atom.GetChiralTag())
+        if new_tag is not None:
+            atom.SetChiralTag(new_tag)
+            flipped += 1
+    return Chem.MolToSmiles(mol) if flipped else None
+
+
+#: The D-amino acids, ``dA`` ... ``dY``, one per canonical residue that has a
+#: stereocentre. Each is typed as its own letter, because chirality is not in
+#: the one-letter alphabet and an alignment has nothing else to offer: a D-leucine
+#: is a leucine to the MSA and to the trunk. What makes it D is the geometry,
+#: and that is carried by the chiral constraint built from the molecule below --
+#: so these residues depend on the CIP ranks assigned in :func:`build`, without
+#: which ``compute_chiral_atom_constraints`` silently emits nothing and a D
+#: residue would be guided as freely as an L one.
+BUILTIN_RESIDUES.update(
+    {
+        f"d{letter}": {"smiles": mirrored, "parent": letter}
+        for letter, smiles in CANONICAL_AA.items()
+        if (mirrored := _mirror_smiles(smiles)) is not None
+    }
+)
 
 #: A label in a sequence: ``X1`` as the user writes it, or ``[X1]`` when the
 #: name needs delimiting. Plain single letters are everything else.
@@ -140,9 +283,15 @@ TOKENS_ENV = "BOLTZ_NONCANONICAL_TOKENS"
 #: and the further from training: no checkpoint has seen atom-level tokens
 #: carrying a real amino-acid type.
 #:
-#: Neither is obviously right, which is why both are reachable; the default per
-#: model is whatever that model already did, so leaving the flag alone changes
-#: nothing.
+#: Neither is obviously right, which is why both are reachable. "residue" is
+#: the default on both models, so the same input is tokenized the same way
+#: whichever one runs it.
+#:
+#: This governs only a residue that carries a parent, which is to say one given
+#: as SMILES through this module. A CCD modification keeps whatever its model
+#: always did with it -- residue-level on Boltz-2, per atom on Boltz-1 --
+#: because those inputs predate the flag and each checkpoint saw them that way;
+#: changing them under an existing input is not this flag's business.
 TOKEN_MODES = ("residue", "atom")
 
 
@@ -546,12 +695,38 @@ def build(label: str, spec: dict | str) -> NonCanonicalResidue:
     order, cb_name = _assign_names(mol, bb)
     mol = Chem.RenumberAtoms(mol, order)
 
+    # Stereochemistry, with a _CIPRank on every atom.
+    # compute_chiral_atom_constraints refuses to look at a molecule unless
+    # *every* atom carries that property -- flagPossibleStereoCenters is what
+    # makes RDKit rank atoms that are not stereogenic as well -- and it refuses
+    # silently, returning no constraints. Without this the chiral potential has
+    # nothing to hold, which costs an L residue little and makes a D residue
+    # meaningless: it would be typed as its L parent and guided towards
+    # whatever geometry the model prefers, which is the L one.
+    Chem.AssignStereochemistry(
+        mol, cleanIt=True, force=True, flagPossibleStereoCenters=True
+    )
+
     # Lazily imported: schema imports this module, so importing it at the top
     # would close the circle.
     from boltz.data.parse.schema import compute_3d_conformer
 
     if not compute_3d_conformer(mol):
         msg = f"{label}: failed to embed a 3D conformer for {smiles!r}"
+        raise NonCanonicalError(msg)
+
+    # The embedding is what the constraint's reference geometry comes from, so
+    # the ranks are reasserted over the molecule that actually carries
+    # coordinates.
+    Chem.AssignStereochemistry(
+        mol, cleanIt=True, force=True, flagPossibleStereoCenters=True
+    )
+    if not all(atom.HasProp("_CIPRank") for atom in mol.GetAtoms()):
+        msg = (
+            f"{label}: RDKit would not rank every atom of {smiles!r}, so no "
+            f"chiral constraint can be built for it and its stereochemistry "
+            f"would go unguided"
+        )
         raise NonCanonicalError(msg)
 
     if explicit is not None:
@@ -585,12 +760,27 @@ def split_sequence(raw_sequence: str, labels: set[str]) -> list[str]:
     ``[X1]``. Both spellings are accepted so that a sequence reads the way the
     user wrote it either way.
     """
+    # Longest first, so a label that starts with another label still reads as
+    # itself. Matched case-sensitively and before anything else: this is what
+    # lets pS, pT and pY be written inline, where the general label form
+    # (a letter then digits) would read them as two residues. A lower-case
+    # letter is never an amino acid, so there is nothing for them to collide
+    # with -- "pS" cannot be read as proline then serine.
+    known = sorted(labels, key=len, reverse=True)
+
     units: list[str] = []
     position = 0
     while position < len(raw_sequence):
         char = raw_sequence[position]
         if char.isspace():
             position += 1
+            continue
+        literal = next(
+            (lab for lab in known if raw_sequence.startswith(lab, position)), None
+        )
+        if literal is not None:
+            units.append(literal)
+            position += len(literal)
             continue
         match = _UNIT_RE.match(raw_sequence, position)
         if match is None:
@@ -623,6 +813,19 @@ def split_sequence(raw_sequence: str, labels: set[str]) -> list[str]:
     return units
 
 
+def mentions_label(raw_sequence: str) -> bool:
+    """Whether a sequence needs resolving at all.
+
+    A sequence using only ``pS``, ``pT``, ``pY`` or a bracketed name carries no
+    ``noncanonical`` block to announce itself, so the parser has to notice it
+    here. Everything else takes the plain character-by-character path it always
+    did, which is what keeps ordinary sequences untouched.
+    """
+    return "[" in raw_sequence or any(
+        label in raw_sequence for label in BUILTIN_RESIDUES
+    )
+
+
 def resolve(
     raw_sequence: str, spec: dict | list, token_map: dict[str, str]
 ) -> tuple[list[str], dict[str, NonCanonicalResidue], str]:
@@ -631,7 +834,9 @@ def resolve(
     Three spellings are accepted, and all three end up as the same thing:
 
     1. inline labels, ``sequence: THISIX1SEQ`` with ``noncanonical: {X1: ...}``
-    2. bracketed labels, ``sequence: THISI[X1]SEQ``
+    2. bracketed labels, ``sequence: THISI[X1]SEQ``, and the built-in names of
+       :data:`BUILTIN_RESIDUES` either way: ``sequence: THISIpYSEQ`` needs no
+       ``noncanonical`` block at all
     3. positions, ``noncanonical: [{position: 6, smiles: ...}]``, which needs no
        label in the sequence at all and replaces whatever letter is there
 
@@ -665,8 +870,27 @@ def resolve(
         msg = f"'noncanonical' must be a mapping or a list, got {type(spec).__name__}"
         raise NonCanonicalError(msg)
 
+    for label in labelled:
+        if len(label) == 1 and label.upper() in token_map:
+            msg = (
+                f"{label!r} cannot be a label: a single letter that is an amino "
+                f"acid code would shadow that residue everywhere in the "
+                f"sequence. Use a longer name, such as {label}1."
+            )
+            raise NonCanonicalError(msg)
+
     residues = {label: build(label, value) for label, value in labelled.items()}
-    units = split_sequence(raw_sequence, set(residues))
+
+    # A built-in label is resolved only where the sequence uses one, and a
+    # declared label of the same name wins: overriding pY with another
+    # protonation state is one entry under 'noncanonical'.
+    units = split_sequence(
+        raw_sequence, set(residues) | set(BUILTIN_RESIDUES)
+    )
+    for unit in units:
+        if unit in residues or unit not in BUILTIN_RESIDUES:
+            continue
+        residues[unit] = build(unit, dict(BUILTIN_RESIDUES[unit]))
 
     # Positional entries replace the residue at that position. They are applied
     # after the split so that a position counts residues, as the user sees them,
@@ -696,3 +920,9 @@ def resolve(
             ", ".join(sorted(unknown)),
         )
     return units, residues, msa_sequence
+
+
+# Checked once, at import, rather than where the table is written: the guard
+# needs find_backbone, which is defined below it. A wrong table raises here,
+# before anything can be parsed with it.
+_check_canonical_configurations()

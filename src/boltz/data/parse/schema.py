@@ -1514,7 +1514,12 @@ def parse_boltz_schema(  # noqa: C901, PLR0915, PLR0912
             # data/parse/noncanonical.py.
             nc_spec = items[0][entity_type].get("noncanonical")
             nc_residues: dict[str, noncanonical.NonCanonicalResidue] = {}
-            if nc_spec:
+            # A sequence can name a built-in residue (pS, pT, pY) or bracket a
+            # label without carrying a 'noncanonical' block at all, so the
+            # sequence itself is asked as well as the block.
+            if nc_spec or (
+                entity_type == "protein" and noncanonical.mentions_label(raw_seq)
+            ):
                 if entity_type != "protein":
                     msg = (
                         "'noncanonical' is only supported for protein entities, "
@@ -1522,7 +1527,7 @@ def parse_boltz_schema(  # noqa: C901, PLR0915, PLR0912
                     )
                     raise ValueError(msg)
                 units, nc_residues, raw_seq = noncanonical.resolve(
-                    raw_seq, nc_spec, token_map
+                    raw_seq, nc_spec or {}, token_map
                 )
                 for label, parsed_nc in nc_residues.items():
                     extra_mols[label] = AllChem.RemoveHs(

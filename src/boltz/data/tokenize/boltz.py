@@ -150,15 +150,18 @@ class BoltzTokenizer(Tokenizer):
                     # shares it.
                     res_type = res["res_type"]
 
-                    # --noncanonical-tokens residue: group the residue under one
-                    # token, the way the standard branch above does and the way
-                    # Boltz-2 does for a modified residue. Only for a residue
-                    # inside a polymer: a ligand's atoms are the whole point of
-                    # tokenizing it per atom, and grouping them would leave the
-                    # trunk one token for the entire molecule.
+                    # Group the residue under one token, the way the standard
+                    # branch above does and the way Boltz-2 does for a modified
+                    # residue. This is the default on both models, so one input
+                    # is tokenized alike whichever model runs it;
+                    # --noncanonical-tokens atom ungroups it again.
                     if (
                         chain["mol_type"] != const.chain_type_ids["NONPOLYMER"]
-                        and noncanonical.token_mode("atom") == "residue"
+                        # A parent marks a residue given as SMILES. Without one
+                        # this is a CCD modification or a ligand, which Boltz-1
+                        # has always tokenized per atom and still does.
+                        and res_type != const.unk_token_ids["PROTEIN"]
+                        and noncanonical.token_mode("residue") == "residue"
                     ):
                         center = struct.atoms[res["atom_center"]]
                         disto = struct.atoms[res["atom_disto"]]
