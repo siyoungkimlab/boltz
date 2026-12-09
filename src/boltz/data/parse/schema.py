@@ -1549,14 +1549,36 @@ def parse_boltz_schema(  # noqa: C901, PLR0915, PLR0912
             # Set atom names
             canonical_order = AllChem.CanonicalRankAtoms(mol)
             Chem.AssignStereochemistry(mol, force=True, cleanIt=True)
-            for atom, can_idx in zip(mol.GetAtoms(), canonical_order):
-                atom_name = atom.GetSymbol().upper() + str(can_idx + 1)
-                if len(atom_name) > 4:
+            stock_names = [
+                atom.GetSymbol().upper() + str(can_idx + 1)
+                for atom, can_idx in zip(mol.GetAtoms(), canonical_order)
+            ]
+            if all(len(n) <= 4 for n in stock_names):
+                atom_names = stock_names
+            else:
+                # LOCAL PATCH: a two-letter element (CL, BR, FE) whose canonical
+                # rank passes 99 gives a 5-character name, which
+                # convert_atom_name cannot pack into its 4-int tuple. Fall back
+                # to per-element numbering in canonical order: deterministic,
+                # unique, and within 4 characters for any realistic ligand.
+                # Same patch as the boltz_original env, so the SMILES arms stay
+                # comparable. The ligand force field is unaffected: map_to()
+                # matches the parameter entry by structure, not by atom name.
+                atom_names = [None] * mol.GetNumAtoms()
+                counts = {}
+                for i in sorted(range(mol.GetNumAtoms()),
+                                key=lambda j: canonical_order[j]):
+                    sym = mol.GetAtomWithIdx(i).GetSymbol().upper()
+                    counts[sym] = counts.get(sym, 0) + 1
+                    atom_names[i] = sym + str(counts[sym])
+                over = [n for n in atom_names if len(n) > 4]
+                if over:
                     msg = (
                         f"{seq} has an atom with a name longer than "
-                        f"4 characters: {atom_name}."
+                        f"4 characters: {over[0]}."
                     )
                     raise ValueError(msg)
+            for atom, atom_name in zip(mol.GetAtoms(), atom_names):
                 atom.SetProp("name", atom_name)
 
             success = compute_3d_conformer(mol)

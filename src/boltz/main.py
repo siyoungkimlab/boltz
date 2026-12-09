@@ -215,6 +215,13 @@ def _ligand_params_env(paths) -> None:
             os.path.abspath(p) for p in paths)
 
 
+def _charge_model_env(value) -> None:
+    """--charge_model: hand it to gaff_params through the environment, which the
+    preprocessing workers inherit."""
+    if value:
+        os.environ["LIGAND_FF_CHARGE_MODEL"] = value
+
+
 def _allow_missing_env(value) -> None:
     """--allow_missing_ligand_params: see gaff_params.missing."""
     if value:
@@ -1351,7 +1358,8 @@ def cli() -> None:
     "--sampler",
     type=str,
     default=None,
-    help="Steer the ligand with a force field: 'gaff2', 'openff-2.2.1' or "
+    help="Steer the ligand with a force field: 'gaff2', an OpenFF release such "
+         "as 'openff-2.2.1' or 'openff-2.3.0', or "
          "'mmff'. This switches on FK resampling and the guidance loop and "
          "applies the benchmarked configuration -- the physicality set without "
          "PoseBusters/bond-length/bond-angle (which override a ligand force "
@@ -1390,6 +1398,19 @@ def cli() -> None:
          "directory of them; repeatable. Written where boonza and AmberTools "
          "are installed with: python gaff_params.py --ligand-ff FF --out FILE "
          "SMILES. Read before the parameter cache.",
+)
+@click.option(
+    "--charge-model",
+    "--charge_model",
+    type=click.Choice(("auto", "nagl", "am1bcc")),
+    expose_value=False,
+    callback=lambda ctx, param, value: _charge_model_env(value),
+    help="Where an OpenFF ligand's partial charges come from: auto (default) is "
+         "what the force field specifies -- NAGL for openff-2.3.0, AM1-BCC "
+         "before it -- or force nagl / am1bcc. NAGL needs openff-nagl and torch "
+         "where the ligand is parameterized; am1bcc needs AmberTools. An "
+         "explicit choice keys its own cache entries, so the two never read "
+         "each other's.",
 )
 @click.option(
     "--allow_missing_ligand_params",
