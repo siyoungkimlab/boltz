@@ -134,9 +134,20 @@ class BoltzTokenizer(Tokenizer):
 
                 # Non-standard are tokenized per atom
                 else:
-                    # We use the unk protein token as res_type
-                    unk_token = const.unk_token["PROTEIN"]
-                    unk_id = const.token_ids[unk_token]
+                    # The type its parser gave it, which for a residue written
+                    # as SMILES is the canonical amino acid it is a version of
+                    # (data/parse/noncanonical.py), so these atom tokens carry a
+                    # real residue type instead of UNK. A ligand and a CCD
+                    # modification both come out of parse_ccd_residue as the
+                    # protein UNK and are unaffected.
+                    #
+                    # Unlike Boltz-2, Boltz-1 has no residue-level branch for a
+                    # non-standard residue, so an in-chain one is tokenized per
+                    # atom here: the atoms are ungrouped, and the MSA still
+                    # reaches them, because process_msa indexes the alignment by
+                    # each token's res_idx and every atom token of a residue
+                    # shares it.
+                    res_type = res["res_type"]
 
                     # Get atom coordinates
                     atom_data = struct.atoms[atom_start:atom_end]
@@ -154,7 +165,7 @@ class BoltzTokenizer(Tokenizer):
                             atom_idx=index,
                             atom_num=1,
                             res_idx=res["res_idx"],
-                            res_type=unk_id,
+                            res_type=res_type,
                             sym_id=chain["sym_id"],
                             asym_id=chain["asym_id"],
                             entity_id=chain["entity_id"],
