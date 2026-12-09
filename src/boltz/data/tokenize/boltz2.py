@@ -4,6 +4,7 @@ from typing import Optional
 import numpy as np
 
 from boltz.data import const
+from boltz.data.parse import noncanonical
 from boltz.data.tokenize.tokenizer import Tokenizer
 from boltz.data.types import (
     AffinityInfo,
@@ -317,6 +318,51 @@ def tokenize_structure(  # noqa: C901, PLR0915
                 res_type = res["res_type"]
                 if res_type == const.unk_token_ids["PROTEIN"]:
                     res_type = get_unk_token(chain)
+
+                # --noncanonical-tokens atom: ungroup the residue, one token per
+                # atom, each keeping the residue's type. The atoms are the same
+                # either way -- the diffusion module already works per atom --
+                # so what this changes is the granularity of the single and pair
+                # representations the trunk builds for the residue, and with it
+                # how much the model can say about one atom rather than the
+                # residue as a whole. See noncanonical.TOKEN_MODES.
+                if noncanonical.token_mode("residue") == "atom":
+                    atom_data = struct.atoms[atom_start:atom_end]
+                    atom_coords = struct.coords[
+                        offset + atom_start : offset + atom_end
+                    ]["coords"]
+                    for i, atom in enumerate(atom_data):
+                        index = atom_start + i
+                        is_present = res["is_present"] & atom["is_present"]
+                        token = TokenData(
+                            token_idx=token_idx,
+                            atom_idx=index,
+                            atom_num=1,
+                            res_idx=res["res_idx"],
+                            res_type=res_type,
+                            res_name=res["name"],
+                            sym_id=chain["sym_id"],
+                            asym_id=chain["asym_id"],
+                            entity_id=chain["entity_id"],
+                            mol_type=chain["mol_type"],
+                            center_idx=index,
+                            disto_idx=index,
+                            center_coords=atom_coords[i],
+                            disto_coords=atom_coords[i],
+                            resolved_mask=is_present,
+                            disto_mask=is_present,
+                            modified=True,
+                            # A single atom has no backbone frame.
+                            frame_rot=np.eye(3).flatten(),
+                            frame_t=np.zeros(3),
+                            frame_mask=False,
+                            cyclic_period=chain["cyclic_period"],
+                            affinity_mask=affinity_mask,
+                        )
+                        token_data.append(token_astuple(token))
+                        atom_to_token[index] = token_idx
+                        token_idx += 1
+                    continue
 
                 # Get center and disto atoms
                 center = struct.atoms[res["atom_center"]]

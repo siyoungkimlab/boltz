@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from boltz.data import const
+from boltz.data.parse import noncanonical
 from boltz.data.tokenize.tokenizer import Tokenizer
 from boltz.data.types import Input, Token, TokenBond, Tokenized
 
@@ -148,6 +149,47 @@ class BoltzTokenizer(Tokenizer):
                     # each token's res_idx and every atom token of a residue
                     # shares it.
                     res_type = res["res_type"]
+
+                    # --noncanonical-tokens residue: group the residue under one
+                    # token, the way the standard branch above does and the way
+                    # Boltz-2 does for a modified residue. Only for a residue
+                    # inside a polymer: a ligand's atoms are the whole point of
+                    # tokenizing it per atom, and grouping them would leave the
+                    # trunk one token for the entire molecule.
+                    if (
+                        chain["mol_type"] != const.chain_type_ids["NONPOLYMER"]
+                        and noncanonical.token_mode("atom") == "residue"
+                    ):
+                        center = struct.atoms[res["atom_center"]]
+                        disto = struct.atoms[res["atom_disto"]]
+                        token = TokenData(
+                            token_idx=token_idx,
+                            atom_idx=res["atom_idx"],
+                            atom_num=res["atom_num"],
+                            res_idx=res["res_idx"],
+                            res_type=res_type,
+                            sym_id=chain["sym_id"],
+                            asym_id=chain["asym_id"],
+                            entity_id=chain["entity_id"],
+                            mol_type=chain["mol_type"],
+                            center_idx=res["atom_center"],
+                            disto_idx=res["atom_disto"],
+                            center_coords=center["coords"],
+                            disto_coords=disto["coords"],
+                            resolved_mask=bool(
+                                res["is_present"] & center["is_present"]
+                            ),
+                            disto_mask=bool(
+                                res["is_present"] & disto["is_present"]
+                            ),
+                            cyclic_period=chain["cyclic_period"],
+                        )
+                        token_data.append(token_astuple(token))
+                        atom_to_token.update(
+                            dict.fromkeys(range(atom_start, atom_end), token_idx)
+                        )
+                        token_idx += 1
+                        continue
 
                     # Get atom coordinates
                     atom_data = struct.atoms[atom_start:atom_end]

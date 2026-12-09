@@ -222,6 +222,13 @@ def _charge_model_env(value) -> None:
         os.environ["LIGAND_FF_CHARGE_MODEL"] = value
 
 
+def _noncanonical_tokens_env(value) -> None:
+    """--noncanonical_tokens: see noncanonical.TOKEN_MODES. Handed over through
+    the environment, which the dataloader's worker processes inherit."""
+    if value:
+        os.environ["BOLTZ_NONCANONICAL_TOKENS"] = value
+
+
 def _allow_missing_env(value) -> None:
     """--allow_missing_ligand_params: see gaff_params.missing."""
     if value:
@@ -1411,6 +1418,20 @@ def cli() -> None:
          "where the ligand is parameterized; am1bcc needs AmberTools. An "
          "explicit choice keys its own cache entries, so the two never read "
          "each other's.",
+)
+@click.option(
+    "--noncanonical-tokens",
+    "--noncanonical_tokens",
+    type=click.Choice(("residue", "atom")),
+    expose_value=False,
+    callback=lambda ctx, param, value: _noncanonical_tokens_env(value),
+    help="How a non-canonical residue given as SMILES in a sequence (X1, X2, "
+         "...) is tokenized: 'residue' is one token for the residue, typed as "
+         "the canonical amino acid it is a version of, and 'atom' is one token "
+         "per atom, each typed the same way, which ungroups the residue for the "
+         "trunk. The default is whatever the model already does for a modified "
+         "residue -- residue for Boltz-2, atom for Boltz-1 -- so leaving this "
+         "alone changes nothing. The atoms themselves are the same either way.",
 )
 @click.option(
     "--allow_missing_ligand_params",

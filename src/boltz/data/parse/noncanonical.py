@@ -36,6 +36,7 @@ parent is logged with its score and the runners-up.
 from __future__ import annotations
 
 import logging
+import os
 import re
 from dataclasses import dataclass
 from typing import Optional
@@ -88,6 +89,41 @@ _MORGAN = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
 
 class NonCanonicalError(ValueError):
     """A non-canonical residue specification that cannot be used."""
+
+
+#: How a non-canonical residue is tokenized. Set from --noncanonical-tokens,
+#: through the environment because the tokenizer runs in the dataloader's
+#: worker processes, as LIGAND_FF_PYTHON and LIGAND_FF_CHARGE_MODEL are.
+TOKENS_ENV = "BOLTZ_NONCANONICAL_TOKENS"
+
+#: "residue": one token for the whole residue, typed as its parent amino acid,
+#: so the trunk sees a residue and the atoms are grouped under it. This is what
+#: Boltz-2 already does for a CCD modification, and it is the closer of the two
+#: to what the model was trained on.
+#:
+#: "atom": one token per atom, each typed as the parent, so the residue's atoms
+#: are ungrouped and get their own pair representation. This is what Boltz-1
+#: already does for any non-standard residue. It is the more expressive choice
+#: and the further from training: no checkpoint has seen atom-level tokens
+#: carrying a real amino-acid type.
+#:
+#: Neither is obviously right, which is why both are reachable; the default per
+#: model is whatever that model already did, so leaving the flag alone changes
+#: nothing.
+TOKEN_MODES = ("residue", "atom")
+
+
+def token_mode(default: str) -> str:
+    """The tokenization asked for, or ``default`` when the flag is unset."""
+    value = os.environ.get(TOKENS_ENV, "").strip().lower()
+    if not value:
+        return default
+    if value not in TOKEN_MODES:
+        msg = (
+            f"{TOKENS_ENV}={value!r}: expected one of {', '.join(TOKEN_MODES)}"
+        )
+        raise NonCanonicalError(msg)
+    return value
 
 
 @dataclass
