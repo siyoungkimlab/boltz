@@ -308,7 +308,15 @@ def tokenize_structure(  # noqa: C901, PLR0915
 
             # Modified residues in Boltz-2 are tokenized at residue level
             else:
-                res_type = get_unk_token(chain)
+                # A modified residue keeps the type its parser gave it: UNK for
+                # a CCD modification, and the parent amino acid for a residue
+                # given as SMILES (data/parse/noncanonical.py), so the trunk and
+                # the MSA see a real residue type rather than UNK. Anything that
+                # was left as the protein UNK falls back to its own polymer's
+                # unknown token, which is what DNA and RNA modifications need.
+                res_type = res["res_type"]
+                if res_type == const.unk_token_ids["PROTEIN"]:
+                    res_type = get_unk_token(chain)
 
                 # Get center and disto atoms
                 center = struct.atoms[res["atom_center"]]
@@ -321,6 +329,36 @@ def tokenize_structure(  # noqa: C901, PLR0915
                 # Apply chain transformation
                 c_coords = struct.coords[offset + res["atom_center"]]["coords"]
                 d_coords = struct.coords[offset + res["atom_disto"]]["coords"]
+
+                # A frame, when the residue's first three atoms really are N, CA
+                # and C. The standard-residue branch above reads atoms 0, 1, 2
+                # as the backbone because const.ref_atoms puts them there; a CCD
+                # modification is in the CCD's own order, where atom 0 is
+                # whatever that file says, so a frame built from it would be
+                # nonsense. Checking the names instead of trusting the order
+                # makes this safe for both, and earns a frame for residues given
+                # as SMILES, which data/parse/noncanonical.py orders N, CA, C
+                # first for exactly this reason. Frames are what the template
+                # featurizer reads, so without one the residue cannot be
+                # templated.
+                frame_rot = np.eye(3).flatten()
+                frame_t = np.zeros(3)
+                frame_mask = False
+                if is_protein and res["atom_num"] >= 3:
+                    backbone = struct.atoms[atom_start : atom_start + 3]
+                    if [str(a["name"]) for a in backbone] == ["N", "CA", "C"]:
+                        frame_mask = bool(
+                            backbone[0]["is_present"]
+                            & backbone[1]["is_present"]
+                            & backbone[2]["is_present"]
+                        )
+                        if frame_mask:
+                            frame_rot, frame_t = compute_frame(
+                                backbone[0]["coords"],
+                                backbone[1]["coords"],
+                                backbone[2]["coords"],
+                            )
+                            frame_rot = frame_rot.flatten()
 
                 # Create token
                 token = TokenData(
@@ -341,9 +379,9 @@ def tokenize_structure(  # noqa: C901, PLR0915
                     resolved_mask=is_present,
                     disto_mask=is_disto_present,
                     modified=True,
-                    frame_rot=np.eye(3).flatten(),
-                    frame_t=np.zeros(3),
-                    frame_mask=False,
+                    frame_rot=frame_rot,
+                    frame_t=frame_t,
+                    frame_mask=frame_mask,
                     cyclic_period=chain["cyclic_period"],
                     affinity_mask=affinity_mask,
                 )

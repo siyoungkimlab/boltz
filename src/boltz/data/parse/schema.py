@@ -1,6 +1,7 @@
+import json
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional
 
@@ -19,6 +20,7 @@ from scipy.optimize import linear_sum_assignment
 
 from boltz.data import const
 from boltz.data.mol import load_molecules
+from boltz.data.parse import noncanonical
 from boltz.data.parse.mmcif import parse_mmcif
 from boltz.data.parse.pdb import parse_pdb
 
@@ -1105,6 +1107,7 @@ def parse_polymer(
     components: dict[str, Mol],
     cyclic: bool,
     mol_dir: Path,
+    noncanonical: Optional[dict] = None,
 ) -> Optional[ParsedChain]:
     """Process a sequence into a chain object.
 
@@ -1143,6 +1146,39 @@ def parse_polymer(
         # Check if modified residue
         # Map MSE to MET
         res_corrected = res_name if res_name != "MSE" else "MET"
+
+        # A non-canonical residue given as SMILES. Parsed exactly like a CCD
+        # modification -- same leaving-atom handling, same geometry, chirality
+        # and force-field constraints -- but typed as its parent amino acid, and
+        # with the token's centre and distogram atoms set to CA and the first
+        # side-chain atom, the way a standard residue's are. parse_ccd_residue
+        # leaves both at atom 0, which for a ligand is arbitrary but for an
+        # in-chain residue would put the token on the backbone nitrogen.
+        parsed_nc = (noncanonical or {}).get(res_name)
+        if parsed_nc is not None:
+            residue = parse_ccd_residue(
+                name=parsed_nc.label,
+                ref_mol=parsed_nc.mol,
+                res_idx=res_idx,
+                drop_leaving_atoms=True,
+            )
+            names = [atom.name for atom in residue.atoms]
+            center = names.index("CA")
+            disto = (
+                names.index(parsed_nc.cb_name)
+                if parsed_nc.cb_name in names
+                else center
+            )
+            parent_token = const.prot_letter_to_token[parsed_nc.parent_letter]
+            parsed.append(
+                replace(
+                    residue,
+                    type=const.token_ids[parent_token],
+                    atom_center=center,
+                    atom_disto=disto,
+                )
+            )
+            continue
 
         # Handle non-standard residues
         if res_corrected not in ref_res:
@@ -1328,6 +1364,14 @@ def parse_boltz_schema(  # noqa: C901, PLR0915, PLR0912
         # Get sequence
         if entity_type in {"protein", "dna", "rna"}:
             seq = str(item[entity_type]["sequence"])
+            # Two chains with the same letters but different non-canonical
+            # residues are two entities, not one: a label such as X1 is only a
+            # placeholder, so merging them would give one chain's X1 to the
+            # other. (Ordinary 'modifications' are not in this key, which is a
+            # pre-existing gap -- the comment above says they are.)
+            if item[entity_type].get("noncanonical"):
+                spec = item[entity_type]["noncanonical"]
+                seq = f"{seq}|noncanonical={json.dumps(spec, sort_keys=True, default=str)}"
         elif entity_type == "ligand":
             assert "smiles" in item[entity_type] or "ccd" in item[entity_type]
             assert "smiles" not in item[entity_type] or "ccd" not in item[entity_type]
@@ -1460,10 +1504,41 @@ def parse_boltz_schema(  # noqa: C901, PLR0915, PLR0912
 
             # Extract sequence
             raw_seq = items[0][entity_type]["sequence"]
+
+            # Non-canonical residues given as SMILES (X1, X2, ...). Resolved
+            # before anything else, because they decide both the residue list
+            # and the sequence that is aligned: raw_seq becomes the sequence
+            # with each label replaced by its parent amino acid, so the MSA is
+            # searched, and the trunk typed, as the canonical residue while the
+            # atoms stay the ones the SMILES describes. See
+            # data/parse/noncanonical.py.
+            nc_spec = items[0][entity_type].get("noncanonical")
+            nc_residues: dict[str, noncanonical.NonCanonicalResidue] = {}
+            if nc_spec:
+                if entity_type != "protein":
+                    msg = (
+                        "'noncanonical' is only supported for protein entities, "
+                        f"not {entity_type}"
+                    )
+                    raise ValueError(msg)
+                units, nc_residues, raw_seq = noncanonical.resolve(
+                    raw_seq, nc_spec, token_map
+                )
+                for label, parsed_nc in nc_residues.items():
+                    extra_mols[label] = AllChem.RemoveHs(
+                        parsed_nc.mol, sanitize=False
+                    )
+            else:
+                units = list(raw_seq)
+
             entity_to_seq[entity_id] = raw_seq
 
-            # Convert sequence to tokens
-            seq = [token_map.get(c, unk_token) for c in list(raw_seq)]
+            # Convert sequence to tokens. A label passes through as itself:
+            # parse_polymer finds it in nc_residues.
+            seq = [
+                unit if unit in nc_residues else token_map.get(unit, unk_token)
+                for unit in units
+            ]
 
             # Apply modifications
             for mod in items[0][entity_type].get("modifications", []):
@@ -1482,6 +1557,7 @@ def parse_boltz_schema(  # noqa: C901, PLR0915, PLR0912
                 components=ccd,
                 cyclic=cyclic,
                 mol_dir=mol_dir,
+                noncanonical=nc_residues,
             )
 
         # Parse a non-polymer

@@ -1,0 +1,553 @@
+"""Non-canonical residues written as SMILES inside a polymer chain.
+
+A residue the user spells ``X1``, ``X2``, ... in a protein sequence and defines
+by SMILES: a post-translational modification, or a peptidomimetic unit, that has
+no CCD code. Boltz asks three things of an in-chain residue that a CCD component
+gives for free, and this module supplies them:
+
+* **Atoms named and ordered so the tokenizer finds the backbone frame.**
+  ``tokenize/boltz2.py`` reads ``atoms[0]``, ``atoms[1]`` and ``atoms[2]`` as N,
+  CA and C to build a protein frame, with a comment saying atoms are always in
+  that order, so the backbone has to come first and in that order.
+* **A ``leaving_atom`` property**, so ``parse_ccd_residue(drop_leaving_atoms=
+  True)`` drops the backbone hydroxyl exactly as it drops a CCD's leaving atoms.
+  Boltz's standard residues carry no OXT (see ``const.ref_atoms``), so the
+  hydroxyl oxygen always goes, whether or not the residue is terminal.
+* **A 3D reference conformer**, which is where ``ref_pos`` comes from.
+
+It also picks the canonical amino acid the residue most resembles. That parent is
+what the trunk and the MSA see -- it becomes the residue's ``type`` -- so a
+phosphoserine is a serine to the alignment and an unnatural leucine analogue is a
+leucine, instead of every one of them being UNK.
+
+The parent is chosen from the **side chain alone**. Every amino acid shares the
+same backbone, so comparing whole molecules washes the difference out: the
+backbone would supply most of the similarity and the ranking would be dominated
+by size. The side chain is cut out the same way on both sides -- the query and
+each of the 20 canonicals go through this module's own ``find_backbone`` -- and
+compared by Morgan-fingerprint Tanimoto, with the heavy-atom count as the
+tie-break. ``parent:`` in the YAML overrides the choice.
+
+Nothing here guesses silently. An unparseable SMILES, a missing or ambiguous
+backbone, an unusable element and a failed embedding each raise, and the chosen
+parent is logged with its score and the runners-up.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass
+from typing import Optional
+
+from rdkit import Chem, DataStructs
+from rdkit.Chem import AllChem, rdFingerprintGenerator
+
+logger = logging.getLogger(__name__)
+
+#: An alpha-amino-acid backbone, written as the free acid the way a CCD
+#: component is: N-CA-C(=O)-OH. The nitrogen is any trivalent N that is not
+#: double-bonded, so an N-methylated or proline-like ring nitrogen still
+#: matches; CA is any sp3 carbon, so an alpha-substituted (Calpha-methyl)
+#: residue matches too. The last oxygen is the one that leaves on forming the
+#: peptide bond, as a neutral acid or a carboxylate.
+BACKBONE_SMARTS = "[NX3;!$([NX3]=*)][CX4][CX3](=[OX1])[OX2,OX1-]"
+
+#: The 20 canonical amino acids as free acids, L where chiral. Only the side
+#: chains are used, cut out with ``find_backbone`` so the query and the
+#: reference are treated identically.
+CANONICAL_AA: dict[str, str] = {
+    "G": "NCC(=O)O",
+    "A": "C[C@@H](N)C(=O)O",
+    "V": "CC(C)[C@@H](N)C(=O)O",
+    "L": "CC(C)C[C@@H](N)C(=O)O",
+    "I": "CC[C@H](C)[C@@H](N)C(=O)O",
+    "P": "OC(=O)[C@@H]1CCCN1",
+    "F": "N[C@@H](Cc1ccccc1)C(=O)O",
+    "Y": "N[C@@H](Cc1ccc(O)cc1)C(=O)O",
+    "W": "N[C@@H](Cc1c[nH]c2ccccc12)C(=O)O",
+    "S": "N[C@@H](CO)C(=O)O",
+    "T": "C[C@@H](O)[C@@H](N)C(=O)O",
+    "C": "N[C@@H](CS)C(=O)O",
+    "M": "CSCC[C@@H](N)C(=O)O",
+    "N": "NC(=O)C[C@@H](N)C(=O)O",
+    "Q": "NC(=O)CC[C@@H](N)C(=O)O",
+    "D": "OC(=O)C[C@@H](N)C(=O)O",
+    "E": "OC(=O)CC[C@@H](N)C(=O)O",
+    "K": "NCCCC[C@@H](N)C(=O)O",
+    "R": "N=C(N)NCCC[C@@H](N)C(=O)O",
+    "H": "N[C@@H](Cc1c[nH]cn1)C(=O)O",
+}
+
+#: A label in a sequence: ``X1`` as the user writes it, or ``[X1]`` when the
+#: name needs delimiting. Plain single letters are everything else.
+_UNIT_RE = re.compile(r"\[([A-Za-z][A-Za-z0-9_]*)\]|([A-Za-z][0-9]+)|([A-Za-z])")
+
+_MORGAN = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+
+
+class NonCanonicalError(ValueError):
+    """A non-canonical residue specification that cannot be used."""
+
+
+@dataclass
+class NonCanonicalResidue:
+    """One resolved ``X1``: the molecule, and the parent it is typed as."""
+
+    label: str
+    smiles: str
+    mol: Chem.Mol
+    parent_letter: str
+    #: Name of the first side-chain atom, used as the token's distogram atom
+    #: the way a standard residue uses CB. None for a glycine-like residue.
+    cb_name: Optional[str]
+    score: Optional[float]
+    ranking: list[tuple[str, float]]
+    explicit_parent: bool
+
+
+@dataclass
+class Backbone:
+    """Atom indices of a matched backbone."""
+
+    n: int
+    ca: int
+    c: int
+    o: int
+    #: The hydroxyl / carboxylate oxygen, which leaves on forming the bond.
+    ox: int
+
+
+def find_backbone(mol: Chem.Mol, what: str = "residue") -> Backbone:
+    """The one alpha-amino-acid backbone in ``mol``.
+
+    Raises when there is none -- the residue cannot sit in a chain without one
+    -- or more than one, where which unit is the residue is the user's call to
+    make, not ours to guess.
+    """
+    pattern = Chem.MolFromSmarts(BACKBONE_SMARTS)
+    matches = mol.GetSubstructMatches(pattern, uniquify=True)
+    if not matches:
+        msg = (
+            f"{what}: no alpha-amino-acid backbone found. Write it as the free "
+            f"amino acid, N-CA-C(=O)-OH, the way a CCD component is written: "
+            f"the hydroxyl is dropped when the residue goes into the chain. "
+            f"SMILES was {Chem.MolToSmiles(mol)!r}"
+        )
+        raise NonCanonicalError(msg)
+    if len(matches) > 1:
+        found = ", ".join(str(m) for m in matches[:4])
+        msg = (
+            f"{what}: {len(matches)} alpha-amino-acid backbones found (atom "
+            f"tuples {found}). This looks like more than one residue; give one "
+            f"residue per label, or split it across several labels."
+        )
+        raise NonCanonicalError(msg)
+    # A dipeptide has only one free acid, so the match above does not catch
+    # it; count amino-acid units, amide-bonded ones included. Taking the
+    # C-terminal unit's backbone would attach the chain through an atom in the
+    # middle of the residue.
+    units = mol.GetSubstructMatches(
+        Chem.MolFromSmarts("[NX3;!$([NX3]=*)][CX4][CX3]=[OX1]"), uniquify=True
+    )
+    if len(units) > 1:
+        msg = (
+            f"{what}: {len(units)} amino-acid units found, so this is a peptide "
+            f"rather than one residue. Give one residue per label."
+        )
+        raise NonCanonicalError(msg)
+
+    n, ca, c, o, ox = matches[0]
+    return Backbone(n=n, ca=ca, c=c, o=o, ox=ox)
+
+
+def _side_chain(
+    mol: Chem.Mol, bb: Backbone
+) -> tuple[Optional[Chem.Mol], int, bool]:
+    """The side chain as a molecule of its own, its heavy-atom count, and
+    whether it closes a ring onto the backbone nitrogen (proline-like).
+
+    Collected by walking out from CA without crossing the backbone, then handed
+    to ``MolFragmentToSmiles`` and reparsed. Deleting atoms from an ``RWMol``
+    instead leaves a molecule with no ring information and broken valences,
+    which makes any fingerprint of it meaningless -- and makes the Morgan
+    generator abort with "RingInfo not initialized". CA is kept, so how the
+    attachment is substituted is part of the comparison.
+    """
+    backbone = {bb.n, bb.c, bb.o, bb.ox}
+    keep = {bb.ca}
+    stack = [
+        neighbour.GetIdx()
+        for neighbour in mol.GetAtomWithIdx(bb.ca).GetNeighbors()
+        if neighbour.GetIdx() not in backbone and neighbour.GetAtomicNum() != 1
+    ]
+    ring_to_n = False
+    while stack:
+        idx = stack.pop()
+        if idx in keep:
+            continue
+        keep.add(idx)
+        for neighbour in mol.GetAtomWithIdx(idx).GetNeighbors():
+            nidx = neighbour.GetIdx()
+            if nidx == bb.n:
+                ring_to_n = True
+            if nidx in backbone or neighbour.GetAtomicNum() == 1:
+                continue
+            if nidx not in keep:
+                stack.append(nidx)
+
+    heavy = len(keep) - 1  # CA is the attachment, not side chain
+    if heavy <= 0:
+        return None, 0, False
+
+    smiles = Chem.MolFragmentToSmiles(mol, atomsToUse=sorted(keep), canonical=True)
+    frag = Chem.MolFromSmiles(smiles)
+    if frag is None:
+        frag = Chem.MolFromSmiles(smiles, sanitize=False)
+        if frag is not None:
+            Chem.SanitizeMol(frag, catchErrors=True)
+    return frag, heavy, ring_to_n
+
+
+_CANONICAL_CACHE: Optional[dict] = None
+
+
+def _canonical_side_chains() -> dict:
+    """{letter: (fragment, heavy atoms, proline-like, fingerprint)}.
+
+    Glycine is absent: it has no side chain, and it is the answer only when the
+    query has none either, which is settled before any comparison.
+    """
+    global _CANONICAL_CACHE  # noqa: PLW0603
+    if _CANONICAL_CACHE is None:
+        cache = {}
+        for letter, smiles in CANONICAL_AA.items():
+            ref = Chem.MolFromSmiles(smiles)
+            if ref is None:  # pragma: no cover - the table is ours
+                msg = f"canonical amino acid {letter} failed to parse"
+                raise NonCanonicalError(msg)
+            frag, heavy, ring_to_n = _side_chain(
+                ref, find_backbone(ref, f"canonical {letter}")
+            )
+            if frag is None:  # glycine
+                continue
+            cache[letter] = (frag, heavy, ring_to_n, _MORGAN.GetFingerprint(frag))
+        _CANONICAL_CACHE = cache
+    return _CANONICAL_CACHE
+
+
+def closest_amino_acid(
+    mol: Chem.Mol, bb: Backbone
+) -> tuple[str, Optional[float], list[tuple[str, float]], str]:
+    """The canonical amino acid this residue is a version of.
+
+    Containment first, fingerprint similarity second, because of what these
+    residues actually are: nearly always a canonical residue with something
+    added -- a phosphate on serine, an acetyl or a methyl on lysine, a methyl on
+    the alpha carbon. For those the canonical side chain is a *substructure* of
+    the query's, which is an exact fact rather than a score, so the answer is
+    the largest canonical side chain the query contains. Similarity alone gets
+    this wrong: small side chains all score about 0.25 against each other, and
+    phosphoserine comes out an aspartate.
+
+    Proline competes only when the query also closes a ring onto the backbone
+    nitrogen. Its side chain is otherwise a bare propyl, which would swallow
+    every unbranched aliphatic residue.
+
+    Returns (letter, tanimoto, ranking, basis).
+    """
+    frag, heavy, ring_to_n = _side_chain(mol, bb)
+    if frag is None:
+        return "G", None, [], "no side chain"
+
+    query_fp = _MORGAN.GetFingerprint(frag)
+    scored = []
+    for letter, (ref_frag, ref_heavy, ref_ring, ref_fp) in (
+        _canonical_side_chains().items()
+    ):
+        if ref_ring != ring_to_n:
+            continue
+        contained = bool(frag.GetSubstructMatch(ref_frag))
+        tanimoto = DataStructs.TanimotoSimilarity(query_fp, ref_fp)
+        scored.append((letter, contained, ref_heavy, tanimoto, abs(heavy - ref_heavy)))
+
+    if not scored:  # a proline-like query with proline somehow absent
+        return "G", None, [], "no comparable canonical residue"
+
+    # Contained before not contained; among the contained the largest, which is
+    # the most specific; otherwise similarity, then the closest size.
+    scored.sort(
+        key=lambda row: (
+            not row[1],
+            -row[2] if row[1] else 0,
+            -row[3],
+            row[4],
+            row[0],
+        )
+    )
+    ranking = [(letter, round(t, 3)) for letter, _, _, t, _ in scored]
+    best = scored[0]
+    basis = (
+        f"its side chain contains {best[0]}'s"
+        if best[1]
+        else "side-chain fingerprint similarity"
+    )
+    return best[0], best[3], ranking, basis
+
+
+def _assign_names(mol: Chem.Mol, bb: Backbone) -> tuple[list[int], Optional[str]]:
+    """Name every atom and return the atom order, plus the first side-chain name.
+
+    The backbone takes its PDB names, N CA C O, and the hydroxyl takes OXT so a
+    reader can see why it was dropped. Everything else is named by element and a
+    running number in canonical rank order: deterministic, unique, within the 4
+    characters ``convert_atom_name`` can pack, and -- unlike guessing CB, CG,
+    CD1 -- correct for a side chain with no canonical topology to name after.
+    """
+    names: dict[int, str] = {
+        bb.n: "N",
+        bb.ca: "CA",
+        bb.c: "C",
+        bb.o: "O",
+        bb.ox: "OXT",
+    }
+    used = set(names.values())
+
+    canonical_order = list(Chem.CanonicalRankAtoms(mol))
+    rest = [i for i in range(mol.GetNumAtoms()) if i not in names]
+    rest.sort(key=lambda i: canonical_order[i])
+
+    counts: dict[str, int] = {}
+    for idx in rest:
+        symbol = mol.GetAtomWithIdx(idx).GetSymbol().upper()
+        while True:
+            counts[symbol] = counts.get(symbol, 0) + 1
+            candidate = f"{symbol}{counts[symbol]}"
+            if candidate not in used:
+                break
+        if len(candidate) > 4:
+            msg = (
+                f"atom name {candidate!r} is longer than 4 characters; the "
+                f"residue has too many atoms of one element to name"
+            )
+            raise NonCanonicalError(msg)
+        names[idx] = candidate
+        used.add(candidate)
+
+    for idx, name in names.items():
+        atom = mol.GetAtomWithIdx(idx)
+        atom.SetProp("name", name)
+        # parse_ccd_residue reads this on every atom it keeps.
+        atom.SetProp("leaving_atom", "1" if idx == bb.ox else "0")
+
+    # The backbone first and in order, because the tokenizer reads atoms 0, 1
+    # and 2 as N, CA and C. OXT follows them: it is dropped on parsing, so it
+    # must not sit between the backbone and the side chain... it does not,
+    # being fourth, and dropping it leaves N, CA, C, O, side chain.
+    heavy_rest = [i for i in rest if mol.GetAtomWithIdx(i).GetAtomicNum() != 1]
+    hydrogens = [i for i in rest if mol.GetAtomWithIdx(i).GetAtomicNum() == 1]
+    order = [bb.n, bb.ca, bb.c, bb.o, bb.ox, *heavy_rest, *hydrogens]
+
+    # The side-chain atom bonded to CA, for the distogram atom. A standard
+    # residue uses CB; a residue whose side chain is only hydrogens has none.
+    cb_name = None
+    for neighbour in mol.GetAtomWithIdx(bb.ca).GetNeighbors():
+        idx = neighbour.GetIdx()
+        if idx in (bb.n, bb.c) or neighbour.GetAtomicNum() == 1:
+            continue
+        cb_name = names[idx]
+        break
+
+    return order, cb_name
+
+
+def build(label: str, spec: dict | str) -> NonCanonicalResidue:
+    """Resolve one label's specification into a residue ready for parsing.
+
+    ``spec`` is the SMILES, or a mapping with ``smiles`` and an optional
+    ``parent`` (a one-letter code) that overrides the inferred parent.
+    """
+    if isinstance(spec, str):
+        spec = {"smiles": spec}
+    if "smiles" not in spec:
+        msg = f"{label}: needs a 'smiles' entry, got keys {sorted(spec)}"
+        raise NonCanonicalError(msg)
+
+    smiles = str(spec["smiles"])
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        msg = f"{label}: RDKit cannot parse the SMILES {smiles!r}"
+        raise NonCanonicalError(msg)
+
+    bb = find_backbone(mol, label)
+
+    explicit = spec.get("parent")
+    if explicit is not None:
+        parent = str(explicit).upper()
+        if parent not in CANONICAL_AA:
+            msg = (
+                f"{label}: parent {explicit!r} is not a one-letter canonical "
+                f"amino acid code ({''.join(sorted(CANONICAL_AA))})"
+            )
+            raise NonCanonicalError(msg)
+        score, ranking, basis = None, [], "given"
+    else:
+        parent, score, ranking, basis = closest_amino_acid(mol, bb)
+
+    # Hydrogens before embedding: ETKDG places them, and parse_ccd_residue
+    # skips them when it reads the atoms, so keeping them costs nothing.
+    mol = AllChem.AddHs(mol)
+    bb = find_backbone(mol, label)
+    order, cb_name = _assign_names(mol, bb)
+    mol = Chem.RenumberAtoms(mol, order)
+
+    # Lazily imported: schema imports this module, so importing it at the top
+    # would close the circle.
+    from boltz.data.parse.schema import compute_3d_conformer
+
+    if not compute_3d_conformer(mol):
+        msg = f"{label}: failed to embed a 3D conformer for {smiles!r}"
+        raise NonCanonicalError(msg)
+
+    if explicit is not None:
+        logger.info("%s: parent %s (given)", label, parent)
+    else:
+        runners = ", ".join(f"{letter} {value:.2f}" for letter, value in ranking[1:4])
+        logger.info(
+            "%s: parent %s, because %s (next by similarity: %s)",
+            label,
+            parent,
+            basis,
+            runners or "none",
+        )
+
+    return NonCanonicalResidue(
+        label=label,
+        smiles=smiles,
+        mol=mol,
+        parent_letter=parent,
+        cb_name=cb_name,
+        score=score,
+        ranking=ranking,
+        explicit_parent=explicit is not None,
+    )
+
+
+def split_sequence(raw_sequence: str, labels: set[str]) -> list[str]:
+    """Split a sequence into one unit per residue.
+
+    A unit is a single letter, or one of ``labels`` written as ``X1`` or
+    ``[X1]``. Both spellings are accepted so that a sequence reads the way the
+    user wrote it either way.
+    """
+    units: list[str] = []
+    position = 0
+    while position < len(raw_sequence):
+        char = raw_sequence[position]
+        if char.isspace():
+            position += 1
+            continue
+        match = _UNIT_RE.match(raw_sequence, position)
+        if match is None:
+            msg = (
+                f"cannot read position {position + 1} of the sequence "
+                f"({raw_sequence[position:position + 8]!r})"
+            )
+            raise NonCanonicalError(msg)
+        bracketed, labelled, letter = match.groups()
+        if bracketed is not None:
+            if bracketed not in labels:
+                msg = (
+                    f"[{bracketed}] is in the sequence but not defined under "
+                    f"'noncanonical' (defined: {sorted(labels) or 'none'})"
+                )
+                raise NonCanonicalError(msg)
+            units.append(bracketed)
+        elif labelled is not None:
+            if labelled not in labels:
+                msg = (
+                    f"{labelled} is in the sequence but not defined under "
+                    f"'noncanonical' (defined: {sorted(labels) or 'none'}). "
+                    f"A letter followed by digits is read as a label."
+                )
+                raise NonCanonicalError(msg)
+            units.append(labelled)
+        else:
+            units.append(letter)
+        position = match.end()
+    return units
+
+
+def resolve(
+    raw_sequence: str, spec: dict | list, token_map: dict[str, str]
+) -> tuple[list[str], dict[str, NonCanonicalResidue], str]:
+    """Read a protein entity's ``noncanonical`` block.
+
+    Three spellings are accepted, and all three end up as the same thing:
+
+    1. inline labels, ``sequence: THISIX1SEQ`` with ``noncanonical: {X1: ...}``
+    2. bracketed labels, ``sequence: THISI[X1]SEQ``
+    3. positions, ``noncanonical: [{position: 6, smiles: ...}]``, which needs no
+       label in the sequence at all and replaces whatever letter is there
+
+    Returns (units, residues, msa_sequence): one unit per residue, the resolved
+    residues by label, and the sequence to align and to hand the trunk, in which
+    every label is its parent's one-letter code. That substitution is the point
+    of the parent: the MSA is searched, and the residue typed, as the canonical
+    amino acid, while the atoms stay the ones the SMILES describes.
+    """
+    positional: list[dict] = []
+    labelled: dict[str, dict | str] = {}
+
+    if isinstance(spec, dict):
+        for key, value in spec.items():
+            labelled[str(key)] = value
+    elif isinstance(spec, list):
+        for entry in spec:
+            if not isinstance(entry, dict):
+                msg = f"'noncanonical' list entries must be mappings, got {entry!r}"
+                raise NonCanonicalError(msg)
+            if "position" in entry:
+                positional.append(entry)
+            elif "label" in entry:
+                labelled[str(entry["label"])] = entry
+            else:
+                msg = (
+                    f"'noncanonical' entry needs 'position' or 'label': {entry!r}"
+                )
+                raise NonCanonicalError(msg)
+    else:
+        msg = f"'noncanonical' must be a mapping or a list, got {type(spec).__name__}"
+        raise NonCanonicalError(msg)
+
+    residues = {label: build(label, value) for label, value in labelled.items()}
+    units = split_sequence(raw_sequence, set(residues))
+
+    # Positional entries replace the residue at that position. They are applied
+    # after the split so that a position counts residues, as the user sees them,
+    # and not characters of a sequence that may hold multi-character labels.
+    for entry in positional:
+        index = int(entry["position"]) - 1
+        if not 0 <= index < len(units):
+            msg = (
+                f"'noncanonical' position {entry['position']} is outside the "
+                f"sequence, which has {len(units)} residues"
+            )
+            raise NonCanonicalError(msg)
+        label = str(entry.get("label") or f"X{index + 1}")
+        if label in residues:
+            msg = f"{label}: defined twice"
+            raise NonCanonicalError(msg)
+        residues[label] = build(label, entry)
+        units[index] = label
+
+    msa_sequence = "".join(
+        residues[unit].parent_letter if unit in residues else unit for unit in units
+    )
+    unknown = {u for u in units if u not in residues and u not in token_map}
+    if unknown:
+        logger.warning(
+            "sequence holds letters that are not amino acids and not labels: %s",
+            ", ".join(sorted(unknown)),
+        )
+    return units, residues, msa_sequence
