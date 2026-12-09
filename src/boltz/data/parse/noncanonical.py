@@ -101,13 +101,14 @@ _RING_AWARE.adjustRingChain = True
 #: while phenylalanine sat at 0.48 similarity, unused.
 MIN_CONTAINMENT_ATOMS = 2
 
-#: Below this similarity, with nothing contained, the ranking is noise and the
-#: parent is a coin toss dressed up as a measurement: 3-cyclohexylalanine, a
-#: pure hydrocarbon, comes out an aspartate at 0.20 with isoleucine fourth. A
-#: wrong parent is not a visible failure -- it silently types the residue and
-#: picks the MSA column the whole chain is aligned against -- so this refuses
-#: instead, and says what to write. Residues that really do resemble a
-#: canonical clear it easily: the pyridylalanines sit at 0.38-0.50.
+#: Below this similarity, with nothing contained, the ranking is thin evidence:
+#: 3-cyclohexylalanine, a pure hydrocarbon, comes out an aspartate at 0.20 with
+#: isoleucine fourth. A parent is still named -- every residue gets one, because
+#: it is a hint for the alignment and the trunk rather than a correctness gate,
+#: and the nearest canonical is more use than no residue at all -- but it is
+#: logged as a warning naming the runners-up, because it is the kind of choice
+#: worth overriding with parent:. Residues that really do resemble a canonical
+#: clear this easily: the pyridylalanines sit at 0.38-0.50.
 MIN_SIMILARITY = 0.3
 
 
@@ -231,7 +232,7 @@ def find_backbone(mol: Chem.Mol, what: str = "residue") -> Backbone:
 
 def _side_chain(
     mol: Chem.Mol, bb: Backbone
-) -> tuple[Optional[Chem.Mol], int, bool]:
+) -> tuple[Optional[Chem.Mol], int, bool, str]:
     """The side chain as a molecule of its own, its heavy-atom count, and
     whether it closes a ring onto the backbone nitrogen (proline-like).
 
@@ -266,7 +267,7 @@ def _side_chain(
 
     heavy = len(keep) - 1  # CA is the attachment, not side chain
     if heavy <= 0:
-        return None, 0, False
+        return None, 0, False, ""
 
     smiles = Chem.MolFragmentToSmiles(mol, atomsToUse=sorted(keep), canonical=True)
     frag = Chem.MolFromSmiles(smiles)
@@ -274,7 +275,22 @@ def _side_chain(
         frag = Chem.MolFromSmiles(smiles, sanitize=False)
         if frag is not None:
             Chem.SanitizeMol(frag, catchErrors=True)
-    return frag, heavy, ring_to_n
+
+    # The side chain again, canonicalized, with CA as a dummy atom: an identity
+    # to compare exactly. Both ends of this matter. CA has to be present,
+    # because dropping it loses where the chain attaches and makes a propyl
+    # indistinguishable from an isopropyl -- norvaline would read as a valine
+    # and tert-leucine as a leucine, each at a spurious 1.00. But CA must not be
+    # an ordinary carbon either, because then leucine's side chain and
+    # isoleucine's are the same five-carbon tree, every score ties between them,
+    # and leucine comes out an ISOLEUCINE. As a dummy it anchors the attachment
+    # without being part of the chain: isobutyl and sec-butyl, told apart.
+    anchored = Chem.RWMol(mol)
+    anchored.GetAtomWithIdx(bb.ca).SetAtomicNum(0)
+    identity = Chem.MolFragmentToSmiles(
+        anchored.GetMol(), atomsToUse=sorted(keep), canonical=True
+    )
+    return frag, heavy, ring_to_n, identity
 
 
 _CANONICAL_CACHE: Optional[dict] = None
@@ -294,7 +310,7 @@ def _canonical_side_chains() -> dict:
             if ref is None:  # pragma: no cover - the table is ours
                 msg = f"canonical amino acid {letter} failed to parse"
                 raise NonCanonicalError(msg)
-            frag, heavy, ring_to_n = _side_chain(
+            frag, heavy, ring_to_n, identity = _side_chain(
                 ref, find_backbone(ref, f"canonical {letter}")
             )
             if frag is None:  # glycine
@@ -304,9 +320,19 @@ def _canonical_side_chains() -> dict:
                 heavy,
                 ring_to_n,
                 _MORGAN.GetFingerprint(frag),
+                identity,
             )
         _CANONICAL_CACHE = cache
     return _CANONICAL_CACHE
+
+
+def _heteroatoms(frag: Chem.Mol) -> frozenset:
+    """The non-carbon elements in a side chain, hydrogens aside."""
+    return frozenset(
+        atom.GetSymbol()
+        for atom in frag.GetAtoms()
+        if atom.GetAtomicNum() not in (1, 6)
+    )
 
 
 def closest_amino_acid(
@@ -335,19 +361,42 @@ def closest_amino_acid(
     nitrogen. Its side chain is otherwise a bare propyl, which would swallow
     every unbranched aliphatic residue.
 
-    Returns (letter, tanimoto, ranking, basis), and raises rather than name a
-    parent it cannot justify: see ``MIN_SIMILARITY``.
+    Every residue gets a parent. One chosen on thin evidence is warned about
+    rather than refused: see ``MIN_SIMILARITY``.
+
+    Returns (letter, tanimoto, ranking, basis).
     """
-    frag, heavy, ring_to_n = _side_chain(mol, bb)
+    frag, heavy, ring_to_n, identity = _side_chain(mol, bb)
     if frag is None:
         return "G", None, [], "no side chain"
 
     query_fp = _MORGAN.GetFingerprint(frag)
+
+    # A side chain of nothing but carbon is typed as a residue whose side chain
+    # is nothing but carbon. Morgan similarity on a short aliphatic fragment is
+    # close to meaningless -- it made norvaline a CYSTEINE and
+    # 3-cyclohexylalanine an ASPARTATE, both ahead of leucine and isoleucine --
+    # and of all the ways to be wrong, handing a hydrocarbon a polar or charged
+    # parent is the one that most misleads the alignment. The rule runs one way
+    # only: a side chain that does carry a heteroatom is compared against
+    # everything, because a pyridine ring belongs with phenylalanine and would
+    # be lost if nitrogen had to match nitrogen.
+    hydrocarbon = not _heteroatoms(frag)
+
+    # Exact first: a side chain that is a canonical side chain belongs to that
+    # residue, and no score should be consulted. Without this an unmodified
+    # residue written as SMILES is not guaranteed to map to itself.
+    for letter, entry in _canonical_side_chains().items():
+        if entry[4] == identity and entry[2] == ring_to_n:
+            return letter, 1.0, [(letter, 1.0)], "its side chain is " + letter + "'s"
+
     scored = []
-    for letter, (ref_frag, ref_heavy, ref_ring, ref_fp) in (
+    for letter, (ref_frag, ref_heavy, ref_ring, ref_fp, _) in (
         _canonical_side_chains().items()
     ):
         if ref_ring != ring_to_n:
+            continue
+        if hydrocarbon and _heteroatoms(ref_frag):
             continue
         contained = ref_heavy >= MIN_CONTAINMENT_ATOMS and bool(
             frag.GetSubstructMatch(ref_frag)
@@ -373,14 +422,16 @@ def closest_amino_acid(
     best = scored[0]
     if not best[1] and best[3] < MIN_SIMILARITY:
         shown = ", ".join(f"{letter} {value:.2f}" for letter, value in ranking[:3])
-        msg = (
-            f"cannot tell which amino acid this residue is a version of: its "
-            f"side chain contains no canonical side chain, and the closest by "
-            f"similarity is only {best[3]:.2f} ({shown}), which is noise. Give "
-            f"the parent explicitly, as 'parent: L' beside the smiles, choosing "
-            f"the residue whose role in a sequence this one plays."
+        logger.warning(
+            "this residue resembles no canonical side chain closely: taking %s "
+            "on a similarity of only %.2f (%s). That parent types the residue "
+            "and picks the MSA column the chain is aligned against, so set "
+            "'parent:' beside the smiles if another residue plays its role "
+            "better.",
+            best[0],
+            best[3],
+            shown,
         )
-        raise NonCanonicalError(msg)
     basis = (
         f"its side chain contains {best[0]}'s"
         if best[1]
