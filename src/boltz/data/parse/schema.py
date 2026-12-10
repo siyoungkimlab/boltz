@@ -1321,6 +1321,7 @@ def parse_boltz_schema(  # noqa: C901, PLR0915, PLR0912
     mol_dir: Optional[Path] = None,
     boltz_2: bool = False,
     ligand_ff: Optional[str] = None,
+    report_dir: Optional[Path] = None,
 ) -> Target:
     """Parse a Boltz input yaml / json.
 
@@ -1394,7 +1395,7 @@ def parse_boltz_schema(  # noqa: C901, PLR0915, PLR0912
     # non-canonical ones, a ligand for every fragment bonded to no residue, and
     # a bond constraint for every cross-link. Nothing below this line knows that
     # peptide: exists. See data/parse/peptide.py.
-    schema = peptide.expand_schema(schema)
+    schema = peptide.expand_schema(schema, name=name, report_dir=report_dir)
 
     # First group items that have the same type, sequence and modifications
     items_to_group = {}

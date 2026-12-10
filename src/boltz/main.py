@@ -859,7 +859,9 @@ def process_input(  # noqa: C901, PLR0912, PLR0915, D103
         if path.suffix.lower() in (".fa", ".fas", ".fasta"):
             target = parse_fasta(path, ccd, mol_dir, boltz2, ligand_ff)
         elif path.suffix.lower() in (".yml", ".yaml"):
-            target = parse_yaml(path, ccd, mol_dir, boltz2, ligand_ff)
+            target = parse_yaml(
+                path, ccd, mol_dir, boltz2, ligand_ff, report_dir=processed_inputs_dir
+            )
         elif path.is_dir():
             msg = f"Found directory {path} instead of .fasta or .yaml, skipping."
             raise RuntimeError(msg)  # noqa: TRY301

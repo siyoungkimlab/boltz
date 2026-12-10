@@ -144,14 +144,25 @@ sequences:
     - peptide:
         id: A
         smiles: 'CC(=O)N[C@H]1CSC(Cl)c2nc3nc(n2)C(Cl)SC[C@H](NC(=O)...)C(=O)N'
-        msa: empty
 ```
+
+No `msa` is given, so one is searched for, with `--use_msa_server` or a path, as
+for any protein chain -- which is the point of reading the sequence out at all.
+The sequence searched with is the one every residue's parent spells: the example
+above is searched as `CPYVAGRATCLICX`, so a phosphoserine aligns as a serine and
+a residue carried as SMILES aligns as the amino acid it is a version of. Setting
+`msa: empty` works and turns that off.
 
 It is rewritten, before anything else looks at it, into the entities above: a
 protein chain whose residues are carried as non-canonical ones, a `ligand` for
 any part that belongs to no residue, and a `bond` constraint for every
-cross-link. Everything the sections above say then applies unchanged, and the
-log says what it read, residue by residue.
+cross-link. Everything the sections above say then applies unchanged.
+
+How it was read is written to `OUT_DIR/processed/inputs/NAME.peptide.yaml`: the
+sequence, the parent of every residue and the evidence for it, what became a
+ligand and every bond declared, above the input that was actually parsed. That
+file holds no `peptide:` entity, so it can be edited and run directly to correct
+anything in it.
 
 What it does:
 

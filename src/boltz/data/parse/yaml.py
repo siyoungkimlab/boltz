@@ -14,6 +14,7 @@ def parse_yaml(
     mol_dir: Path,
     boltz2: bool = False,
     ligand_ff: Optional[str] = None,
+    report_dir: Optional[Path] = None,
 ) -> Target:
     """Parse a Boltz input yaml / json.
 
@@ -67,4 +68,6 @@ def parse_yaml(
         data = yaml.safe_load(file)
 
     name = path.stem
-    return parse_boltz_schema(name, data, ccd, mol_dir, boltz2, ligand_ff=ligand_ff)
+    return parse_boltz_schema(
+        name, data, ccd, mol_dir, boltz2, ligand_ff=ligand_ff, report_dir=report_dir
+    )

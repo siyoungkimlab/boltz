@@ -48,8 +48,11 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Optional
 
+import click
+import yaml
 from rdkit import Chem
 
 from boltz.data.parse import noncanonical as nc
@@ -253,7 +256,10 @@ def _linker_rings(mol: Chem.Mol, backbone: set[int]) -> list[set[int]]:
 
 
 def _prune_shared_rings(
-    mol: Chem.Mol, units: list[tuple[int, int, int, int]], owner: dict[int, int]
+    mol: Chem.Mol,
+    units: list[tuple[int, int, int, int]],
+    owner: dict[int, int],
+    order: list[int],
 ) -> list[str]:
     """Take a ring shared by two residues away from both. Edits ``owner``.
 
@@ -279,10 +285,13 @@ def _prune_shared_rings(
             continue
         for atom in system:
             owner.pop(atom, None)
+        # owner is keyed by unit, and units are numbered as the SMILES writes
+        # them; a residue's position is where the chain puts it.
+        position = {unit: index for index, unit in enumerate(order, start=1)}
         notes.append(
             f"a ring of {len(system)} atoms is shared by residues "
-            f"{sorted(o + 1 for o in owners)}; it is held out of all of them and "
-            f"handed over as a ligand bonded to each"
+            f"{sorted(position[o] for o in owners)}; it is held out of all of "
+            f"them and handed over as a ligand bonded to each"
         )
 
     # Anything a residue reached only through that ring is now stranded: it
@@ -397,7 +406,7 @@ def decompose(smiles: str) -> Decomposition:
     order, cyclic, order_notes, runs, branched = _order(mol, units)
     notes.extend(order_notes)
     owner = _claim_atoms(mol, units)
-    notes.extend(_prune_shared_rings(mol, units, owner))
+    notes.extend(_prune_shared_rings(mol, units, owner, order))
 
     residues: list[Residue] = []
     for position, unit_idx in enumerate(order, start=1):
@@ -471,8 +480,7 @@ def decompose(smiles: str) -> Decomposition:
     if components:
         notes.append(
             f"{len(components)} segment(s) belong to no residue "
-            f"({sum(len(g) for g in components)} atoms); these are the bonded "
-            f"ligands a peptide: entity would hand over separately"
+            f"({sum(len(g) for g in components)} atoms)"
         )
 
     return Decomposition(
@@ -572,6 +580,26 @@ def _parent(
     if residue.score is not None and residue.score >= nc.MIN_SIMILARITY:
         return mine
     return from_boonza or mine
+
+
+def _aligned(units: list[str], noncanonical: dict[str, dict]) -> str:
+    """The sequence an MSA is searched with: every label is its parent.
+
+    Worked out the same way :func:`noncanonical.resolve` will when the rewritten
+    entity is parsed, rather than by calling it: resolving builds and embeds
+    every residue again, and this is a string.
+    """
+    letters = []
+    for unit in units:
+        if unit in noncanonical:
+            letters.append(noncanonical[unit]["parent"])
+        elif unit in nc.BUILTIN_RESIDUES:
+            letters.append(nc.BUILTIN_RESIDUES[unit]["parent"])
+        elif unit in nc.BUILTIN_CAPS or unit in nc.CAP_CODES:
+            letters.append("X")
+        else:
+            letters.append(unit)
+    return "".join(letters)
 
 
 def _boonza_names(
@@ -806,6 +834,8 @@ def expand(
     noncanonical: dict[str, dict] = {}
     builds: dict[int, nc.NonCanonicalResidue] = {}
     unreadable: list[int] = []
+    #: One row per residue for the report: (as written, typed as, atoms, why).
+    table: list[tuple[str, str, int, str]] = []
 
     for residue in decomposition.residues:
         letter, basis = _parent(residue, named.get(residue.index))
@@ -817,6 +847,16 @@ def expand(
             plain = _plain_residue(residue, letter)
             if plain is not None:
                 units.append(plain)
+                table.append(
+                    (
+                        plain,
+                        letter,
+                        len(residue.atoms),
+                        "identical to the free amino acid"
+                        if len(plain) == 1
+                        else "identical to its D form",
+                    )
+                )
                 continue
 
         label = f"X{residue.index}"
@@ -831,12 +871,13 @@ def expand(
             )
             unreadable.append(residue.index)
             units.append(UNREADABLE)
+            table.append(
+                (UNREADABLE, "X", len(residue.atoms), f"could not be read: {exc}")
+            )
             continue
         units.append(label)
         noncanonical[label] = entry
-        notes.append(
-            f"residue {residue.index} [{label}] is typed as {letter}: {basis}"
-        )
+        table.append((f"[{label}]", letter, len(residue.atoms), basis))
 
     # The fragments first: one of them may be a C-terminal amide, which is a
     # cap and so belongs in the sequence before it is written out.
@@ -847,7 +888,7 @@ def expand(
             continue
         if kind == "amide":
             units.append("NH2")
-            notes.append("the chain ends in an amide, carried as an NH2 cap")
+            table.append(("[NH2]", "X", 1, "the chain ends in an amide: a cap"))
             continue
         fragment = _fragment_mol(mol, group)
         if fragment is None:
@@ -953,13 +994,49 @@ def expand(
     if unreadable:
         notes.append(
             f"{len(unreadable)} of {len(decomposition.residues)} residues could "
-            f"not be read: positions {unreadable}"
+            f"not be read, so their atoms are the CCD's unknown residue and not "
+            f"the ones given: positions {unreadable}"
         )
-    return items, constraints, notes
+
+    aligned = _aligned(units, noncanonical)
+    report = [
+        f"chain {'+'.join(ids)}: {len(units)} positions "
+        f"({len(decomposition.residues)} residues"
+        + (f" and {len(units) - len(decomposition.residues)} cap"
+           + ("s" if len(units) - len(decomposition.residues) > 1 else "")
+           if len(units) > len(decomposition.residues) else "")
+        + f") read from {decomposition.n_atoms} atoms"
+        + (", cyclic" if protein.get("cyclic") else ""),
+        f"written as   {sequence}",
+        f"aligned as   {aligned}"
+        + ("   (this is the sequence the MSA is searched with)"),
+        "",
+        f"  {'pos':>4}  {'as written':<12} {'typed':<5} {'atoms':>5}  how it was named",
+    ]
+    report += [
+        f"  {position:>4}  {written:<12} {typed:<5} {atoms:>5}  {why}"
+        for position, (written, typed, atoms, why) in enumerate(table, start=1)
+    ]
+    if notes:
+        report += ["", "notes:"]
+        report += [f"  - {note}" for note in notes]
+    return items, constraints, report
 
 
-def expand_schema(schema: dict) -> dict:
-    """Rewrite every ``peptide:`` entity in a parsed input into known ones."""
+def expanded_name(name: str) -> str:
+    """The file the reading of a peptide: entity is written to."""
+    return f"{name}.peptide.yaml"
+
+
+def expand_schema(
+    schema: dict, name: str = "input", report_dir: Optional[Path] = None
+) -> dict:
+    """Rewrite every ``peptide:`` entity in a parsed input into known ones.
+
+    How each one was read is written to ``report_dir`` as the expanded input
+    with the reading above it in comments, so it can be checked, and corrected
+    by running that file instead.
+    """
     sequences = schema.get("sequences", [])
     if not any("peptide" in item for item in sequences):
         return schema
@@ -975,22 +1052,64 @@ def expand_schema(schema: dict) -> dict:
 
     rewritten: list[dict] = []
     constraints = list(schema.get("constraints", []))
+    report: list[str] = []
     for item in sequences:
         if "peptide" not in item:
             rewritten.append(item)
             continue
         spec = dict(item["peptide"])
         threshold = spec.pop("match_threshold", None)
-        items, new_constraints, notes = expand(
+        items, new_constraints, lines = expand(
             spec, taken, None if threshold is None else float(threshold)
         )
         rewritten.extend(items)
         constraints.extend(new_constraints)
-        for note in notes:
-            logger.info("peptide %s: %s", spec.get("id"), note)
+        report += lines + [""]
+        for line in lines:
+            logger.info("%s", line)
+        protein = items[0]["protein"]
+        click.echo(
+            f"Read peptide {protein['id']} as {protein['sequence']}, aligned as "
+            f"{_aligned_from(protein)}"
+            + (f", plus {len(items) - 1} fragment(s) as ligands" if len(items) > 1 else "")
+        )
 
     out = dict(schema)
     out["sequences"] = rewritten
     if constraints:
         out["constraints"] = constraints
+
+    if report_dir is not None:
+        try:
+            report_dir.mkdir(parents=True, exist_ok=True)
+            body = yaml.safe_dump(out, sort_keys=False, default_flow_style=False)
+            path = report_dir / expanded_name(name)
+            path.write_text(
+                "\n".join(
+                    [
+                        f"# How a peptide: entity of {name} was read.",
+                        "#",
+                        *[f"# {line}".rstrip() for line in report],
+                        "# Below is the input that was actually parsed. Nothing here",
+                        "# is a peptide: entity any more, so this file can be edited",
+                        "# and run directly to correct anything above.",
+                        "",
+                        body,
+                    ]
+                )
+            )
+            click.echo(f"Wrote how it was read to {path}")
+        except OSError as exc:  # pragma: no cover - a report must not stop a run
+            logger.warning("could not write the peptide report: %s", exc)
     return out
+
+
+def _aligned_from(protein: dict) -> str:
+    """The aligned sequence of an already-rewritten protein entity."""
+    labels = protein.get("noncanonical") or {}
+    units = nc.split_sequence(
+        protein["sequence"],
+        set(labels) | set(nc.BUILTIN_RESIDUES) | set(nc.BUILTIN_CAPS),
+        bracket_only=set(nc.BUILTIN_CAPS) - set(labels),
+    )
+    return _aligned(units, labels)
