@@ -229,6 +229,13 @@ def _noncanonical_tokens_env(value) -> None:
         os.environ["BOLTZ_NONCANONICAL_TOKENS"] = value
 
 
+def _noncanonical_parent_env(value) -> None:
+    """--noncanonical_parent: see noncanonical.PARENT_MODES. Through the
+    environment, as the tokenization is, so the workers inherit it."""
+    if value:
+        os.environ["BOLTZ_NONCANONICAL_PARENT"] = value
+
+
 def _allow_missing_env(value) -> None:
     """--allow_missing_ligand_params: see gaff_params.missing."""
     if value:
@@ -1420,6 +1427,21 @@ def cli() -> None:
          "where the ligand is parameterized; am1bcc needs AmberTools. An "
          "explicit choice keys its own cache entries, so the two never read "
          "each other's.",
+)
+@click.option(
+    "--noncanonical-parent",
+    "--noncanonical_parent",
+    type=click.Choice(("msa", "type")),
+    expose_value=False,
+    callback=lambda ctx, param, value: _noncanonical_parent_env(value),
+    help="What the canonical amino acid inferred for a non-canonical residue "
+         "decides. 'msa' (default) gives it only the alignment: it picks the "
+         "MSA column the residue is aligned against, and the token stays the "
+         "unknown residue, which is how this model is given a CCD modification. "
+         "'type' also types the token as that amino acid, which is worth it "
+         "only where the parent is a fact rather than a guess -- it cost 8.95 A "
+         "against 1.47 on cyclosporin A, whose residues nothing canonical "
+         "resembles. The parse log gives the similarity each was chosen on.",
 )
 @click.option(
     "--noncanonical-tokens",

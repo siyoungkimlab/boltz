@@ -635,7 +635,8 @@ def _aligned(units: list[str], noncanonical: dict[str, dict]) -> str:
     letters = []
     for unit in units:
         if unit in noncanonical:
-            letters.append(noncanonical[unit]["parent"])
+            entry = noncanonical[unit]
+            letters.append(entry.get("align_as") or entry["parent"])
         elif unit in nc.BUILTIN_RESIDUES:
             letters.append(nc.BUILTIN_RESIDUES[unit]["parent"])
         elif unit in nc.BUILTIN_CAPS or unit in nc.CAP_CODES:

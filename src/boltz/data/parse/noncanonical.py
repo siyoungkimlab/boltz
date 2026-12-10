@@ -320,6 +320,46 @@ TOKENS_ENV = "BOLTZ_NONCANONICAL_TOKENS"
 #: changing them under an existing input is not this flag's business.
 TOKEN_MODES = ("residue", "atom")
 
+#: What the inferred parent is allowed to decide. Set from --noncanonical-parent.
+PARENT_ENV = "BOLTZ_NONCANONICAL_PARENT"
+
+#: The parent does two separable jobs: it picks the MSA column the residue is
+#: aligned against, and it types the residue's token.
+#:
+#: "msa" (the default) gives it only the alignment. The token stays the unknown
+#: residue, which is what this model is given for a CCD modification and so the
+#: only typing any checkpoint has seen for a residue that is not standard. The
+#: parent still decides the sequence that is searched and aligned, which is what
+#: it is for.
+#:
+#: "type" gives it both, so the trunk sees a leucine where an N-methyl-leucine
+#: is. That looks like more information and measured as less: on six PRETZEL
+#: peptides it cost 8.95 A against 1.47 on cyclosporin A, 7.98 against 1.46 on
+#: an analogue of it, and 5.43 against 1.34 on 8CIX_B, best of five samples,
+#: pocket-aligned, everything else equal. The reason is visible in the parse
+#: log: those residues are N-methylated, nothing canonical resembles them, and
+#: each was typed on a side-chain similarity of 0.23 to 0.25. A confident wrong
+#: answer is worse to the trunk than no answer, and the ligand arm -- one
+#: molecule, no residues at all -- beat "type" on the same targets.
+#:
+#: So "type" is for a parent that is a fact rather than a guess: a phosphoserine
+#: is a serine, and a D-leucine is a leucine. The log gives the similarity each
+#: was chosen on, which is how to tell the two cases apart.
+PARENT_MODES = ("msa", "type")
+
+
+def parent_mode(default: str = "msa") -> str:
+    """What the parent decides, or ``default`` when the flag is unset."""
+    value = os.environ.get(PARENT_ENV, "").strip().lower()
+    if not value:
+        return default
+    if value not in PARENT_MODES:
+        msg = (
+            f"{PARENT_ENV}={value!r}: expected one of {', '.join(PARENT_MODES)}"
+        )
+        raise NonCanonicalError(msg)
+    return value
+
 
 def token_mode(default: str) -> str:
     """The tokenization asked for, or ``default`` when the flag is unset."""
@@ -342,6 +382,11 @@ class NonCanonicalResidue:
     smiles: str
     mol: Chem.Mol
     parent_letter: str
+    #: The letter this residue contributes to the sequence that is searched and
+    #: aligned. The parent, unless ``align_as`` beside the smiles says
+    #: otherwise -- ``align_as: X`` to put nothing in the query for a residue
+    #: whose parent is not to be trusted.
+    align_letter: str
     #: Name of the first side-chain atom, used as the token's distogram atom
     #: the way a standard residue uses CB. None for a glycine-like residue.
     cb_name: Optional[str]
@@ -755,6 +800,14 @@ def build(label: str, spec: dict | str) -> NonCanonicalResidue:
         )
         raise NonCanonicalError(msg)
 
+    # The parent aligns as itself unless told otherwise. Aligning a thin
+    # parent as X instead was tried and is not better: on the six PRETZEL
+    # peptides it cost 1.63 A against 1.47 (median, best of five), and nothing
+    # anywhere. A letter chosen on a 0.23 similarity is still worth more to a
+    # search than no letter, so the choice is left to whoever writes the input.
+    align_as = spec.get("align_as")
+    align_letter = str(align_as).upper() if align_as is not None else parent
+
     if explicit is not None:
         logger.info("%s: parent %s (given)", label, parent)
     else:
@@ -772,6 +825,7 @@ def build(label: str, spec: dict | str) -> NonCanonicalResidue:
         smiles=smiles,
         mol=mol,
         parent_letter=parent,
+        align_letter=align_letter,
         cb_name=cb_name,
         score=score,
         ranking=ranking,
@@ -951,7 +1005,7 @@ def resolve(
     # A cap is X to the alignment: it occupies a residue position, as it does in
     # the structure, and has no amino acid to be aligned as.
     msa_sequence = "".join(
-        residues[unit].parent_letter
+        residues[unit].align_letter
         if unit in residues
         else "X"
         if unit in CAP_CODES

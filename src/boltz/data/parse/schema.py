@@ -21,6 +21,7 @@ from scipy.optimize import linear_sum_assignment
 from boltz.data import const
 from boltz.data.mol import load_molecules
 from boltz.data.parse import noncanonical, peptide
+from boltz.data.parse import noncanonical as noncanonical_mod
 from boltz.data.parse.mmcif import parse_mmcif
 from boltz.data.parse.pdb import parse_pdb
 
@@ -1146,6 +1147,7 @@ def parse_polymer(
     cyclic: bool,
     mol_dir: Path,
     noncanonical: Optional[dict] = None,
+    ligand_ff: Optional[str] = None,
 ) -> Optional[ParsedChain]:
     """Process a sequence into a chain object.
 
@@ -1187,18 +1189,26 @@ def parse_polymer(
 
         # A non-canonical residue given as SMILES. Parsed exactly like a CCD
         # modification -- same leaving-atom handling, same geometry, chirality
-        # and force-field constraints -- but typed as its parent amino acid, and
+        # and force-field terms -- but typed as its parent amino acid, and
         # with the token's centre and distogram atoms set to CA and the first
         # side-chain atom, the way a standard residue's are. parse_ccd_residue
         # leaves both at atom 0, which for a ligand is arbitrary but for an
         # in-chain residue would put the token on the backbone nitrogen.
         parsed_nc = (noncanonical or {}).get(res_name)
         if parsed_nc is not None:
+            # A ligand force field reaches a polymer here and nowhere else.
+            # The standard residues of a chain have the model's own protein
+            # terms and were trained on; a residue given as SMILES was not, and
+            # it is the one part of a peptide chain that a force field knows
+            # better than the model does. Terms that touch the leaving atom are
+            # dropped with it, which compute_ligand_ff_constraints does by
+            # skipping anything not in the atom map.
             residue = parse_ccd_residue(
                 name=parsed_nc.label,
                 ref_mol=parsed_nc.mol,
                 res_idx=res_idx,
                 drop_leaving_atoms=True,
+                ligand_ff=ligand_ff,
             )
             names = [atom.name for atom in residue.atoms]
             center = names.index("CA")
@@ -1207,15 +1217,15 @@ def parse_polymer(
                 if parsed_nc.cb_name in names
                 else center
             )
-            parent_token = const.prot_letter_to_token[parsed_nc.parent_letter]
-            parsed.append(
-                replace(
-                    residue,
-                    type=const.token_ids[parent_token],
-                    atom_center=center,
-                    atom_disto=disto,
-                )
-            )
+            # The token's centre and distogram atoms are CA and the first
+            # side-chain atom either way: parse_ccd_residue leaves both at atom
+            # 0, which for a ligand is arbitrary but for an in-chain residue
+            # would put the token on the backbone nitrogen.
+            changes = {"atom_center": center, "atom_disto": disto}
+            if noncanonical_mod.parent_mode() == "type":
+                parent_token = const.prot_letter_to_token[parsed_nc.parent_letter]
+                changes["type"] = const.token_ids[parent_token]
+            parsed.append(replace(residue, **changes))
             continue
 
         # Handle non-standard residues
@@ -1612,6 +1622,7 @@ def parse_boltz_schema(  # noqa: C901, PLR0915, PLR0912
                 cyclic=cyclic,
                 mol_dir=mol_dir,
                 noncanonical=nc_residues,
+                ligand_ff=ligand_ff,
             )
 
         # Parse a non-polymer

@@ -128,6 +128,24 @@ in the sequence directly:
 * `[ACE]`, `[FOR]`, `[NME]`, `[NH2]` -- terminal caps, which must be bracketed
   because `ACE` and `NME` are also three amino acids in a row.
 
+The parent has two jobs, and `--noncanonical-parent` chooses how many of them
+it gets. `msa` (the default) gives it only the alignment: it picks the MSA column
+and the residue's token stays `UNK`, which is what this model is given for a CCD
+modification. `type` also types the token as that amino acid. `type` is worth it
+only where the parent is a fact -- a phosphoserine is a serine -- and costs a
+great deal where it is a guess: on six PRETZEL peptides it gave 8.95 A against
+1.47 on cyclosporin A and 7.98 against 1.46 on an analogue, whose N-methylated
+residues were each typed on a side-chain similarity of 0.23 to 0.25. `res_type`
+of a real amino acid together with `is_standard` false is a pairing no checkpoint
+was trained on, and a confident wrong residue is worse to the trunk than an
+unknown one. The parse log gives the similarity each parent was chosen on.
+
+`align_as` overrides the letter a residue contributes to the sequence that is
+searched, without touching its parent: `align_as: X` puts nothing in the query
+for a residue whose parent is not to be trusted. Doing that automatically below
+the similarity line was tried and is not better (1.63 A against 1.47 on the same
+six), so the letter stays unless asked.
+
 `--noncanonical-tokens` chooses how these residues are tokenized: `residue`
 (default) gives the whole residue one token typed as its parent, as Boltz-2 does
 for a CCD modification; `atom` gives every atom its own token, as Boltz-1 does
