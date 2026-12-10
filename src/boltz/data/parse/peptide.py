@@ -9,9 +9,17 @@ which atoms belong to no residue at all.
 What it is for: a ``peptide:`` input that behaves like a protein chain -- an MSA
 searched on the inferred sequence, a trunk typed residue by residue -- while the
 atoms stay the ones the SMILES describes, as for the single residues in
-``noncanonical``. That wiring is deliberately not here yet. This module reports,
-so the decomposition can be read and scored against known sequences before
-anything is predicted from it.
+``noncanonical``. :func:`expand` is that wiring, and it does not interpret the
+input itself: it rewrites a ``peptide:`` entity into a ``protein:`` entity whose
+non-canonical residues are these fragments, plus a ligand entity for every
+fragment bonded to no residue and a bond constraint for every cross-link. So
+everything downstream sees input it already understood, and the only new thing
+here is the reading.
+
+The residues are named by boonza's ``pseudopeptide_units``, the same template
+search that decides which atoms of a pseudopeptide keep the protein force field,
+with its percentage rule turned on. Where boonza has nothing to say the
+inference in :mod:`boltz.data.parse.noncanonical` answers instead.
 
 How it works, and where it can be wrong:
 
@@ -38,12 +46,15 @@ How it works, and where it can be wrong:
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Optional
 
 from rdkit import Chem
 
 from boltz.data.parse import noncanonical as nc
+
+logger = logging.getLogger(__name__)
 
 #: A backbone unit: nitrogen, alpha carbon, carbonyl carbon, carbonyl oxygen.
 #: Deliberately looser than :data:`noncanonical.BACKBONE_SMARTS`, which wants
@@ -69,6 +80,9 @@ class Residue:
     basis: str
     #: True when the side chain is exactly that canonical residue's.
     exact: bool
+    #: Fingerprint similarity to the parent's side chain, where that is what
+    #: chose it. None when the choice was structural, or when there was none.
+    score: Optional[float]
     is_dextro: bool
     n_substituted: bool
 
@@ -80,6 +94,12 @@ class Decomposition:
     sequence: str
     residues: list[Residue]
     cyclic: bool
+    #: How many separate backbone runs there are. One is a chain; more means the
+    #: SMILES holds several peptides, which no single sequence can describe.
+    runs: int = 1
+    #: Whether a backbone carbonyl feeds two nitrogens, or a nitrogen two
+    #: carbonyls, so the residues do not form a line at all.
+    branched: bool = False
     #: Connected components of atoms belonging to no residue, as atom indices.
     ligands: list[tuple[int, ...]] = field(default_factory=list)
     ligand_smiles: list[str] = field(default_factory=list)
@@ -112,9 +132,13 @@ def _units(mol: Chem.Mol) -> list[tuple[int, int, int, int]]:
 
 def _order(
     mol: Chem.Mol, units: list[tuple[int, int, int, int]]
-) -> tuple[list[int], bool, list[str]]:
-    """Order units along the chain. Returns (order, cyclic, notes)."""
+) -> tuple[list[int], bool, list[str], int, bool]:
+    """Order units along the chain.
+
+    Returns (order, cyclic, notes, runs, branched).
+    """
     notes: list[str] = []
+    branched = False
     n_of = {i: u[0] for i, u in enumerate(units)}
     c_of = {i: u[2] for i, u in enumerate(units)}
     n_owner = {u[0]: i for i, u in enumerate(units)}
@@ -127,6 +151,7 @@ def _order(
             if j is None or j == i:
                 continue
             if i in nxt or j in prev:
+                branched = True
                 notes.append(
                     f"residue {i + 1} or {j + 1} is branched at the backbone; "
                     f"the peptide is not a simple sequence"
@@ -156,7 +181,7 @@ def _order(
         if i not in seen:
             order.append(i)
     _ = n_of
-    return order, cyclic, notes
+    return order, cyclic, notes, max(len(starts), 1), branched
 
 
 def _claim_atoms(
@@ -202,6 +227,98 @@ def _claim_atoms(
                     nxt.append((nidx, i))
         frontier = nxt
     return owner
+
+
+def _linker_rings(mol: Chem.Mol, backbone: set[int]) -> list[set[int]]:
+    """Ring systems that hold no backbone atom, fused ones merged.
+
+    Only these can be a crosslinker. Rings are filtered before being merged,
+    not after: a macrocyclic peptide's backbone ring shares atoms with every
+    ring fused to it, so merging first puts the staple and the backbone in one
+    system, which then looks like a residue's own ring and is left alone. That
+    is exactly how a triazine staple survived this test and took three residues
+    down with it.
+    """
+    systems: list[set[int]] = []
+    for ring in mol.GetRingInfo().AtomRings():
+        ring_set = set(ring)
+        if ring_set & backbone:
+            continue
+        overlapping = [s for s in systems if s & ring_set]
+        for s in overlapping:
+            systems.remove(s)
+            ring_set |= s
+        systems.append(ring_set)
+    return systems
+
+
+def _prune_shared_rings(
+    mol: Chem.Mol, units: list[tuple[int, int, int, int]], owner: dict[int, int]
+) -> list[str]:
+    """Take a ring shared by two residues away from both. Edits ``owner``.
+
+    Splitting a flexible bridge between the residues it joins is right: each
+    cysteine of a disulfide keeps its own sulfur, and each half caps into a
+    residue. A ring cannot be split that way. Half an aromatic ring will not
+    sanitize, let alone kekulize, so the residue cannot be capped at all and is
+    lost -- which is what a triazine or an aryl staple does to every residue it
+    joins.
+
+    Such a ring system is not part of any one residue: it is a crosslinker, and
+    what it chemically is, is a separate molecule bonded to several side chains.
+    So it is un-owned here and leaves as a fragment, which ``expand`` hands over
+    as a ligand with a bond constraint to each residue it touches. A ring that
+    holds a backbone atom is a residue's own -- proline's, and every N-C ring of
+    a cyclized backbone -- and is never taken away.
+    """
+    notes: list[str] = []
+    backbone = {atom for unit in units for atom in unit}
+    for system in _linker_rings(mol, backbone):
+        owners = {owner[a] for a in system if a in owner}
+        if len(owners) < 2:  # noqa: PLR2004
+            continue
+        for atom in system:
+            owner.pop(atom, None)
+        notes.append(
+            f"a ring of {len(system)} atoms is shared by residues "
+            f"{sorted(o + 1 for o in owners)}; it is held out of all of them and "
+            f"handed over as a ligand bonded to each"
+        )
+
+    # Anything a residue reached only through that ring is now stranded: it
+    # would make the residue's fragment two disconnected pieces. Keep only what
+    # is still connected to the backbone.
+    for i, unit in enumerate(units):
+        mine = {a for a, who in owner.items() if who == i}
+        keep = {unit[0], unit[1], unit[2], unit[3]} & mine
+        stack = list(keep)
+        while stack:
+            idx = stack.pop()
+            for neighbour in mol.GetAtomWithIdx(idx).GetNeighbors():
+                nidx = neighbour.GetIdx()
+                if nidx in mine and nidx not in keep:
+                    keep.add(nidx)
+                    stack.append(nidx)
+        for atom in mine - keep:
+            owner.pop(atom, None)
+    return notes
+
+
+def _fragment_mol(mol: Chem.Mol, group: tuple[int, ...]) -> Optional[Chem.Mol]:
+    """One connected group of atoms as a molecule of its own.
+
+    Written out and re-read rather than handed over as a fragment: the ligand
+    entity it becomes is a SMILES string, and this is the string.
+    """
+    rw = Chem.RWMol(mol)
+    for idx in sorted(set(range(mol.GetNumAtoms())) - set(group), reverse=True):
+        rw.RemoveAtom(idx)
+    out = rw.GetMol()
+    try:
+        Chem.SanitizeMol(out)
+    except Exception:  # noqa: BLE001
+        return None
+    return out
 
 
 def _capped(mol: Chem.Mol, atoms: set[int], c_idx: int) -> Optional[Chem.Mol]:
@@ -277,9 +394,10 @@ def decompose(smiles: str) -> Decomposition:
         )
         raise nc.NonCanonicalError(msg)
 
-    order, cyclic, order_notes = _order(mol, units)
+    order, cyclic, order_notes, runs, branched = _order(mol, units)
     notes.extend(order_notes)
     owner = _claim_atoms(mol, units)
+    notes.extend(_prune_shared_rings(mol, units, owner))
 
     residues: list[Residue] = []
     for position, unit_idx in enumerate(order, start=1):
@@ -288,12 +406,13 @@ def decompose(smiles: str) -> Decomposition:
         capped = _capped(mol, atoms, c)
 
         letter, token, basis, exact, dextro = "X", "X", "could not be capped", False, False
+        score = None
         frag_smiles = ""
         if capped is not None:
             frag_smiles = Chem.MolToSmiles(capped)
             try:
                 backbone = nc.find_backbone(capped, f"residue {position}")
-                letter, _, _, basis = nc.closest_amino_acid(capped, backbone)
+                letter, score, _, basis = nc.closest_amino_acid(capped, backbone)
                 side = nc._side_chain(capped, backbone)  # noqa: SLF001
                 exact = basis.startswith("its side chain is")
                 config = _configuration(capped, backbone.ca)
@@ -322,6 +441,7 @@ def decompose(smiles: str) -> Decomposition:
                 smiles=frag_smiles,
                 basis=basis,
                 exact=exact,
+                score=score,
                 is_dextro=dextro,
                 n_substituted=n_sub,
             )
@@ -359,8 +479,518 @@ def decompose(smiles: str) -> Decomposition:
         sequence="".join(r.letter for r in residues),
         residues=residues,
         cyclic=cyclic,
+        runs=runs,
+        branched=branched,
         ligands=components,
         ligand_smiles=ligand_smiles,
         notes=notes,
         n_atoms=mol.GetNumAtoms(),
     )
+#: How much of a template boonza has to cover before its name for a residue is
+#: used, handed to :func:`boonza.gaff.pseudopeptide_units` as ``partial``.
+#:
+#: boonza without the rule names only whole templates and ALA/GLY/PRO
+#: backbones, which on the PRETZEL peptides leaves four fifths of the residues
+#: unnamed or called alanine. The rule earns its keep below 0.7, and 0.5 is
+#: where it stops improving; a residue it still cannot name falls through to
+#: this module's own inference, which is what the single-residue path uses.
+MATCH_THRESHOLD = 0.5
+
+#: Written into the sequence for a residue that could not be read at all: the
+#: chain keeps its length and the alignment its register, but the residue is
+#: built from the CCD's UNK and the atoms the SMILES gave are lost. Only a
+#: residue whose fragment will not cap or carry a backbone gets here.
+UNREADABLE = "X"
+
+
+def _canonical(smiles: Optional[str]) -> Optional[str]:
+    """``smiles`` as RDKit writes it, so two spellings can be compared."""
+    if not smiles:
+        return None
+    mol = Chem.MolFromSmiles(smiles)
+    return None if mol is None else Chem.MolToSmiles(mol)
+
+
+def _plain_residue(residue: Residue, letter: str) -> Optional[str]:
+    """How to write this residue if it needs no SMILES: "A", "dA", or None.
+
+    The test is molecular identity, not similarity: the fragment is compared
+    with the free amino acid it would have to be, stereochemistry included.
+    That is what makes it safe to throw the atoms away and let the CCD supply
+    them -- an N-methylated or alpha-substituted residue fails it, as it must,
+    and so does a residue whose configuration is not the one being claimed.
+    Glycine passes it, which "has an identical side chain" cannot say: it has
+    no side chain to be identical.
+    """
+    fragment = _canonical(residue.smiles)
+    if fragment is None:
+        return None
+    if fragment == _canonical(nc.CANONICAL_AA.get(letter)):
+        return letter
+    mirrored = nc.BUILTIN_RESIDUES.get(f"d{letter}")
+    if mirrored and fragment == _canonical(mirrored["smiles"]):
+        return f"d{letter}"
+    return None
+
+
+#: How :func:`noncanonical.closest_amino_acid` says it knows, strongest first.
+#: Coupled to the wording of that function's ``basis``, which is why it is read
+#: in one place only.
+_IDENTICAL = "its side chain is"
+_CONTAINS = "its side chain contains"
+
+
+def _parent(
+    residue: Residue, from_boonza: Optional[tuple[str, str]]
+) -> tuple[str, str]:
+    """The letter to type a residue as, and the evidence for it.
+
+    boonza does the matching, as the templates are what a force field would use
+    and agreeing with them is worth something -- but not ahead of a fact. Its
+    whole-template match and an identical side chain are both facts and agree
+    wherever both exist. A canonical side chain found entire inside the fragment
+    is also a fact; boonza's percentage rule, at the 50% it needs to be useful
+    at all, is not, and ranking by coverage makes it prefer the smaller
+    template: it reads a guanidine as a histidine because five of imidazolium's
+    six heavy atoms is a better fraction than five of arginine's seven. So
+    containment is taken first and the percentage rule fills in behind it, which
+    is also the order the two measure in on the PRETZEL peptides.
+
+    What is left is two pieces of weak evidence, a similarity and a coverage,
+    on scales that cannot be compared. They are separated by the similarity
+    this fork already treats as the line between a resemblance and a guess:
+    above it the similarity decides, below it there is nothing to defend and
+    the template coverage is taken instead.
+    """
+    mine = (residue.letter, f"inferred here, {residue.basis}")
+    if residue.basis.startswith(_IDENTICAL):
+        return mine
+    if from_boonza and from_boonza[1].startswith("boonza residue"):
+        return from_boonza
+    if residue.basis.startswith(_CONTAINS):
+        return mine
+    if residue.score is not None and residue.score >= nc.MIN_SIMILARITY:
+        return mine
+    return from_boonza or mine
+
+
+def _boonza_names(
+    smiles: str, residues: list[Residue], threshold: float
+) -> dict[int, tuple[str, str]]:
+    """Name each residue with boonza, as ``{position: (letter, basis)}``.
+
+    The matching is boonza's ``pseudopeptide_units``, the same pass a
+    ``gaff2_patch(pseudopeptide=...)`` uses to decide which atoms keep the
+    protein force field, with the percentage rule turned on. Residues it
+    reports as a backbone or a cap are left out: it has found no side chain to
+    name, which is not the same as naming one.
+    """
+    try:
+        import boonza
+        from boonza.gaff import pseudopeptide_units
+    except ImportError as exc:  # pragma: no cover - a dependency, not a path
+        msg = (
+            "a peptide: entity needs boonza to name its residues, and boonza "
+            "cannot be imported. It is a dependency of this package, so this "
+            "means the environment is incomplete: pip install -e . in the "
+            "boltz checkout, or pip install 'boonza @ "
+            "git+https://github.com/siyoungkimlab/boonza'."
+        )
+        raise nc.NonCanonicalError(msg) from exc
+
+    from boltz.data import const
+
+    system = boonza.from_smiles(smiles, name="PEP")
+    units = pseudopeptide_units(system, partial=threshold)
+    by_ca = {u["backbone"]["CA"]: u for u in units if u["backbone"]}
+
+    out: dict[int, tuple[str, str]] = {}
+    for residue in residues:
+        unit = by_ca.get(residue.backbone[1])
+        if unit is None or unit["match"] not in ("residue", "partial"):
+            continue
+        letter = const.prot_token_to_letter.get(unit["family"])
+        if not letter or letter == "X":
+            continue
+        basis = f"boonza {unit['match']} match to {unit['template']}"
+        if unit["match"] == "partial":
+            basis += f" ({unit['coverage']:.0%} of its heavy atoms)"
+        out[residue.index] = (letter, basis)
+    return out
+
+
+def _atom_names(
+    mol: Chem.Mol, residue: Residue, built: nc.NonCanonicalResidue
+) -> dict[int, str]:
+    """``{atom index in the whole peptide: its name in the built residue}``.
+
+    Needed to write a cross-link as a bond constraint, which names its atoms.
+    The built residue is a re-parse of the fragment's SMILES with hydrogens
+    added and its atoms renumbered, so the indices are not the fragment's: the
+    fragment is matched into it instead. Symmetric atoms may match either way
+    round, which costs nothing -- they are the same atom to the model.
+    """
+    capped = _capped(mol, set(residue.atoms), residue.backbone[2])
+    if capped is None:
+        return {}
+    match = built.mol.GetSubstructMatch(capped)
+    if len(match) != capped.GetNumAtoms():
+        return {}
+    names: dict[int, str] = {}
+    for position, original in enumerate(sorted(residue.atoms)):
+        atom = built.mol.GetAtomWithIdx(match[position])
+        if atom.HasProp("name"):
+            names[original] = atom.GetProp("name")
+    return names
+
+
+def _ligand_names(
+    smiles: str, group: tuple[int, ...], fragment: Chem.Mol
+) -> dict[int, str]:
+    """``{atom index in the whole peptide: its name as a ligand}``.
+
+    The parser re-reads the SMILES written out here and names its atoms from
+    their canonical ranks, so the names are reproduced by doing the same to the
+    same string, through the parser's own function rather than a copy of it.
+    """
+    from boltz.data.parse.schema import ligand_atom_names
+
+    reparsed = Chem.MolFromSmiles(smiles)
+    if reparsed is None:
+        return {}
+    match = reparsed.GetSubstructMatch(fragment)
+    if len(match) != fragment.GetNumAtoms():
+        return {}
+    # AddHs appends, so a heavy atom keeps its index and its name with it.
+    names = ligand_atom_names(Chem.AddHs(reparsed), smiles)
+    return {
+        original: names[match[position]]
+        for position, original in enumerate(sorted(group))
+    }
+
+
+def _cross_links(
+    mol: Chem.Mol, decomposition: Decomposition
+) -> list[tuple[int, int, int, int]]:
+    """Bonds between two residues that the chain itself does not imply.
+
+    A polymer's backbone connectivity is implicit in residue order, and a
+    head-to-tail closure is what ``cyclic`` means, so neither is returned. What
+    is left is every staple, disulfide and side-chain lactam, which has to be
+    declared or the two halves are predicted as unconnected fragments.
+    """
+    owner: dict[int, int] = {}
+    for residue in decomposition.residues:
+        for atom in residue.atoms:
+            owner[atom] = residue.index
+
+    implicit = set()
+    chain = decomposition.residues
+    for before, after in zip(chain, chain[1:]):
+        implicit.add(frozenset((before.backbone[2], after.backbone[0])))
+    if decomposition.cyclic and len(chain) > 1:
+        implicit.add(frozenset((chain[-1].backbone[2], chain[0].backbone[0])))
+
+    links = []
+    for bond in mol.GetBonds():
+        i, j = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
+        residue_i, residue_j = owner.get(i), owner.get(j)
+        if residue_i is None or residue_j is None or residue_i == residue_j:
+            continue
+        if frozenset((i, j)) in implicit:
+            continue
+        links.append((residue_i, i, residue_j, j))
+    return links
+
+
+def _terminal(
+    mol: Chem.Mol, group: tuple[int, ...], decomposition: Decomposition
+) -> Optional[str]:
+    """What a one-atom fragment hanging off a carbonyl carbon really is.
+
+    ``_claim_atoms`` walks out from CA and from the nitrogen, so what sits on
+    the far side of the last residue's carbonyl carbon belongs to no residue:
+    for a peptide written as a free acid that is the hydroxyl, and for the far
+    commoner C-terminal amide it is the nitrogen. Neither is a ligand.
+
+    Returns "acid", "amide", or None if the fragment is a molecule in its own
+    right. The hydroxyl is dropped: every residue is capped back into a free
+    acid anyway, and its OXT is flagged as leaving, which is what boltz does
+    with a protein C-terminus regardless. The amide becomes an NH2 cap, which
+    is what it is.
+    """
+    if len(group) != 1:
+        return None
+    atom = mol.GetAtomWithIdx(group[0])
+    carbonyls = {r.backbone[2] for r in decomposition.residues}
+    neighbours = [n.GetIdx() for n in atom.GetNeighbors()]
+    if len(neighbours) != 1 or neighbours[0] not in carbonyls:
+        return None
+    if atom.GetAtomicNum() == 8:
+        return "acid"
+    if atom.GetAtomicNum() == 7:
+        return "amide"
+    return None
+
+
+def _free_ids(taken: set[str], how_many: int) -> list[str]:
+    """Chain ids for the fragments a peptide hands over as ligands."""
+    out: list[str] = []
+    candidates = [chr(c) for c in range(ord("A"), ord("Z") + 1)]
+    candidates += [f"L{n}" for n in range(1, 100)]
+    for candidate in candidates:
+        if len(out) == how_many:
+            break
+        if candidate not in taken:
+            out.append(candidate)
+            taken.add(candidate)
+    if len(out) != how_many:
+        msg = "no chain ids left for the peptide's non-peptidic fragments"
+        raise nc.NonCanonicalError(msg)
+    return out
+
+
+def expand(
+    spec: dict, taken: set[str], threshold: Optional[float] = None
+) -> tuple[list[dict], list[dict], list[str]]:
+    """One ``peptide:`` entity as entities the rest of the parser knows.
+
+    Returns ``(items, constraints, notes)``. The peptide becomes a protein
+    entity whose sequence is the one read out of the SMILES, with every residue
+    that is not plainly a canonical amino acid carried as a non-canonical
+    residue under that entity -- so the MSA is searched on the inferred
+    sequence and the trunk typed residue by residue, while the atoms stay the
+    SMILES's own. Disconnected fragments become ligand entities and every
+    cross-link becomes a bond constraint.
+    """
+    if "smiles" not in spec:
+        msg = f"a peptide: entity needs a 'smiles' entry, got keys {sorted(spec)}"
+        raise nc.NonCanonicalError(msg)
+    smiles = str(spec["smiles"])
+    ids = spec["id"]
+    ids = [ids] if isinstance(ids, str) else list(ids)
+
+    decomposition = decompose(smiles)
+    mol = Chem.MolFromSmiles(smiles)
+    notes = list(decomposition.notes)
+
+    # One entity is one chain. Two backbone runs in one SMILES are two
+    # peptides, and a branched backbone is not a sequence at all; either would
+    # come out as a plausible-looking chain that is not the molecule given, so
+    # neither is guessed at.
+    if decomposition.runs > 1 or decomposition.branched:
+        what = (
+            f"{decomposition.runs} separate backbone runs"
+            if decomposition.runs > 1
+            else "a branched backbone"
+        )
+        msg = (
+            f"the SMILES has {what}, which one chain cannot describe. Give each "
+            f"chain as its own peptide: entity and declare what joins them "
+            f"under 'constraints' as a bond."
+        )
+        raise nc.NonCanonicalError(msg)
+
+    named = _boonza_names(
+        smiles,
+        decomposition.residues,
+        MATCH_THRESHOLD if threshold is None else threshold,
+    )
+    linked = {
+        position
+        for link in _cross_links(mol, decomposition)
+        for position in (link[0], link[2])
+    }
+
+    units: list[str] = []
+    noncanonical: dict[str, dict] = {}
+    builds: dict[int, nc.NonCanonicalResidue] = {}
+    unreadable: list[int] = []
+
+    for residue in decomposition.residues:
+        letter, basis = _parent(residue, named.get(residue.index))
+        # A cross-linked residue stays a non-canonical residue even when its
+        # side chain is a canonical one, because the constraint has to name the
+        # atom the link lands on and these are the atoms this module named. A
+        # CCD residue's names would have to be inferred all over again.
+        if residue.index not in linked:
+            plain = _plain_residue(residue, letter)
+            if plain is not None:
+                units.append(plain)
+                continue
+
+        label = f"X{residue.index}"
+        entry = {"smiles": residue.smiles, "parent": letter}
+        try:
+            builds[residue.index] = nc.build(label, dict(entry))
+        except nc.NonCanonicalError as exc:
+            notes.append(
+                f"residue {residue.index} could not be built as a residue "
+                f"({exc}); it is {UNREADABLE} in the sequence and its atoms "
+                f"are the CCD's unknown residue, not the ones given"
+            )
+            unreadable.append(residue.index)
+            units.append(UNREADABLE)
+            continue
+        units.append(label)
+        noncanonical[label] = entry
+        notes.append(
+            f"residue {residue.index} [{label}] is typed as {letter}: {basis}"
+        )
+
+    # The fragments first: one of them may be a C-terminal amide, which is a
+    # cap and so belongs in the sequence before it is written out.
+    fragments: list[tuple[tuple[int, ...], str, Chem.Mol]] = []
+    for group in decomposition.ligands:
+        kind = _terminal(mol, group, decomposition)
+        if kind == "acid":
+            continue
+        if kind == "amide":
+            units.append("NH2")
+            notes.append("the chain ends in an amide, carried as an NH2 cap")
+            continue
+        fragment = _fragment_mol(mol, group)
+        if fragment is None:
+            msg = (
+                f"a fragment of {len(group)} atoms belongs to no residue and "
+                f"will not stand on its own as a molecule, so it can neither be "
+                f"a residue nor a ligand. The SMILES cannot be read as a peptide."
+            )
+            raise nc.NonCanonicalError(msg)
+        fragments.append((group, Chem.MolToSmiles(fragment), fragment))
+
+    sequence = "".join(
+        unit if len(unit) <= 2 else f"[{unit}]" for unit in units  # noqa: PLR2004
+    )
+
+    protein: dict = {"id": spec["id"], "sequence": sequence}
+    if noncanonical:
+        protein["noncanonical"] = noncanonical
+    for passed in ("msa", "cyclic"):
+        if passed in spec:
+            protein[passed] = spec[passed]
+    if "cyclic" not in protein and decomposition.cyclic:
+        protein["cyclic"] = True
+        notes.append("the backbone closes on itself, so the chain is cyclic")
+
+    items: list[dict] = [{"protein": protein}]
+    #: {atom index -> (chain id, atom name)} for every atom handed over as part
+    #: of a ligand, so a bond into one can be declared.
+    in_fragment: dict[int, tuple[str, Optional[str]]] = {}
+    for fragment_id, (group, smiles_out, fragment) in zip(
+        _free_ids(taken, len(fragments)), fragments
+    ):
+        items.append({"ligand": {"id": fragment_id, "smiles": smiles_out}})
+        names = _ligand_names(smiles_out, group, fragment)
+        for atom in group:
+            in_fragment[atom] = (fragment_id, names.get(atom))
+        notes.append(
+            f"chain {fragment_id}: {len(group)} atoms belonging to no residue, "
+            f"handed over as a ligand ({smiles_out})"
+        )
+
+    names_in: dict[int, dict[int, str]] = {}
+
+    def named(position: int, atom: int) -> Optional[str]:
+        """The atom's name in residue ``position``, or None if it has none."""
+        if position not in builds:
+            return None
+        if position not in names_in:
+            names_in[position] = _atom_names(
+                mol, decomposition.residues[position - 1], builds[position]
+            )
+        return names_in[position].get(atom)
+
+    constraints: list[dict] = []
+
+    Atom = tuple[str, int, Optional[str]]
+
+    def declare(one: Atom, two: Atom, what: str) -> None:
+        """Declare one bond, or say why it could not be."""
+        if one[2] is None or two[2] is None:
+            notes.append(
+                f"{what} could not be named, so it is NOT declared and the two "
+                f"ends will be predicted unconnected"
+            )
+            return
+        constraints.append(
+            {"bond": {"atom1": list(one), "atom2": list(two)}}
+        )
+        notes.append(f"{what}, declared as a bond constraint")
+
+    for residue_i, atom_i, residue_j, atom_j in _cross_links(mol, decomposition):
+        for chain_id in ids:
+            declare(
+                (chain_id, residue_i, named(residue_i, atom_i)),
+                (chain_id, residue_j, named(residue_j, atom_j)),
+                f"cross-link {residue_i}:{named(residue_i, atom_i)} - "
+                f"{residue_j}:{named(residue_j, atom_j)}",
+            )
+
+    # A fragment is a ligand with a bond to every residue it was cut from --
+    # a staple, most often -- and without these the residues and the staple are
+    # predicted as separate molecules that happen to be nearby.
+    owner_of = {
+        atom: residue.index
+        for residue in decomposition.residues
+        for atom in residue.atoms
+    }
+    for bond in mol.GetBonds():
+        ends = (bond.GetBeginAtomIdx(), bond.GetEndAtomIdx())
+        for atom, other in (ends, ends[::-1]):
+            if atom not in owner_of or other not in in_fragment:
+                continue
+            position = owner_of[atom]
+            fragment_id, fragment_name = in_fragment[other]
+            for chain_id in ids:
+                declare(
+                    (chain_id, position, named(position, atom)),
+                    (fragment_id, 1, fragment_name),
+                    f"link {position}:{named(position, atom)} - "
+                    f"{fragment_id}:{fragment_name}",
+                )
+
+    if unreadable:
+        notes.append(
+            f"{len(unreadable)} of {len(decomposition.residues)} residues could "
+            f"not be read: positions {unreadable}"
+        )
+    return items, constraints, notes
+
+
+def expand_schema(schema: dict) -> dict:
+    """Rewrite every ``peptide:`` entity in a parsed input into known ones."""
+    sequences = schema.get("sequences", [])
+    if not any("peptide" in item for item in sequences):
+        return schema
+
+    taken: set[str] = set()
+    for item in sequences:
+        entity = next(iter(item.values()))
+        ids = entity.get("id") if isinstance(entity, dict) else None
+        if isinstance(ids, str):
+            taken.add(ids)
+        elif isinstance(ids, list):
+            taken.update(str(i) for i in ids)
+
+    rewritten: list[dict] = []
+    constraints = list(schema.get("constraints", []))
+    for item in sequences:
+        if "peptide" not in item:
+            rewritten.append(item)
+            continue
+        spec = dict(item["peptide"])
+        threshold = spec.pop("match_threshold", None)
+        items, new_constraints, notes = expand(
+            spec, taken, None if threshold is None else float(threshold)
+        )
+        rewritten.extend(items)
+        constraints.extend(new_constraints)
+        for note in notes:
+            logger.info("peptide %s: %s", spec.get("id"), note)
+
+    out = dict(schema)
+    out["sequences"] = rewritten
+    if constraints:
+        out["constraints"] = constraints
+    return out

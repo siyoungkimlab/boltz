@@ -20,12 +20,15 @@ sequences:
     - ENTITY_TYPE:
         id: CHAIN_ID 
         sequence: SEQUENCE      # only for protein, dna, rna
-        smiles: 'SMILES'        # only for ligand, exclusive with ccd
+        smiles: 'SMILES'        # only for ligand and peptide, exclusive with ccd
         ccd: CCD                # only for ligand, exclusive with smiles
-        msa: MSA_PATH           # only for protein
+        msa: MSA_PATH           # only for protein and peptide
         modifications:
           - position: RES_IDX   # index of residue, starting from 1
             ccd: CCD            # CCD code of the modified residue
+        noncanonical:           # only for protein: residues given as SMILES
+          LABEL: 'SMILES'       # the label is written in the sequence
+        match_threshold: 0.5    # only for peptide
         cyclic: false
     - ENTITY_TYPE:
         id: [CHAIN_ID, CHAIN_ID]    # multiple ids in case of multiple identical entities
@@ -81,6 +84,93 @@ The `modifications` field is optional and allows specification of modified resid
 - `ccd`: CCD code of the modified residue (currently supported only for CCD ligands)  
 
 The `cyclic` flag indicates whether a polymer chain (not ligands) is cyclic.
+
+### Non-canonical residues
+
+A residue that no one-letter code describes -- a post-translational modification,
+a peptidomimetic building block, a D-amino acid -- is given as SMILES under
+`noncanonical` and named in the sequence:
+
+```yaml
+sequences:
+    - protein:
+        id: A
+        sequence: "MKWVT[X1]ISLLLFSSAYS"
+        noncanonical:
+          X1: 'N[C@@H](COP(=O)([O-])[O-])C(=O)O'
+```
+
+The SMILES must be the free amino acid, N-CA-C(=O)-OH, which is how the CCD
+writes a component: that backbone is what is found in it, and the hydroxyl is
+the atom that leaves when the residue enters the chain. The label may be written
+bare (`MKWVTX1ISL`) or in brackets; brackets are clearer and are required for a
+name that could be read as residues.
+
+Each residue is typed as the canonical amino acid it is a version of, which is
+inferred from its side chain and can be given instead:
+
+```yaml
+          X1: {smiles: 'N[C@@H](COP(=O)([O-])[O-])C(=O)O', parent: S}
+```
+
+That parent is what the MSA is searched with and what the trunk sees, while the
+atoms stay the ones the SMILES describes. So a phosphoserine aligns as a serine
+and is predicted with its phosphate.
+
+Residues common enough to be worth a name need no SMILES at all, and are written
+in the sequence directly:
+
+* `pS`, `pT`, `pY` -- phosphoserine, phosphothreonine, phosphotyrosine, as the
+  dianions they are at physiological pH.
+* `dA` ... `dY` -- the D-amino acids. These are typed as their own letter, since
+  chirality is not in the one-letter alphabet; what makes them D is a chiral
+  constraint built from the molecule.
+* `[ACE]`, `[FOR]`, `[NME]`, `[NH2]` -- terminal caps, which must be bracketed
+  because `ACE` and `NME` are also three amino acids in a row.
+
+`--noncanonical-tokens` chooses how these residues are tokenized: `residue`
+(default) gives the whole residue one token typed as its parent, as Boltz-2 does
+for a CCD modification; `atom` gives every atom its own token, as Boltz-1 does
+for any non-standard residue. Both work on either model.
+
+### Peptides given as one SMILES
+
+A macrocycle, a stapled peptide or any peptidomimetic is often handed around as
+a single SMILES with no sequence attached. The `peptide` entity reads the
+sequence back out of it:
+
+```yaml
+sequences:
+    - peptide:
+        id: A
+        smiles: 'CC(=O)N[C@H]1CSC(Cl)c2nc3nc(n2)C(Cl)SC[C@H](NC(=O)...)C(=O)N'
+        msa: empty
+```
+
+It is rewritten, before anything else looks at it, into the entities above: a
+protein chain whose residues are carried as non-canonical ones, a `ligand` for
+any part that belongs to no residue, and a `bond` constraint for every
+cross-link. Everything the sections above say then applies unchanged, and the
+log says what it read, residue by residue.
+
+What it does:
+
+* Finds the backbone units (N-CA-C=O) and orders them along the chain, so
+  N-methylated, alpha-substituted and proline-like residues are all residues.
+* Names each one with boonza's template search, falling back to this fork's own
+  side-chain inference. A residue that is exactly a canonical amino acid becomes
+  its letter, a D one becomes `dX`, and anything else is carried as SMILES.
+* Closes the chain itself: a backbone that closes on itself sets `cyclic`.
+* Hands a ring shared by several residues -- a triazine or aryl staple -- over as
+  a ligand bonded to each of them, because that is what a crosslinker is. A
+  flexible bridge such as a disulfide is split between the residues it joins
+  instead, each keeping its own half.
+* Reads a C-terminal amide as an `[NH2]` cap.
+
+`match_threshold` (default 0.5) is how much of a template boonza must cover
+before its name for a residue is used. A SMILES holding two separate peptide
+chains, or a branched backbone, is refused rather than guessed at: give each
+chain its own entity and declare what joins them under `constraints`.
 
 ### Constraints
 

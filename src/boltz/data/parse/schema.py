@@ -20,7 +20,7 @@ from scipy.optimize import linear_sum_assignment
 
 from boltz.data import const
 from boltz.data.mol import load_molecules
-from boltz.data.parse import noncanonical
+from boltz.data.parse import noncanonical, peptide
 from boltz.data.parse.mmcif import parse_mmcif
 from boltz.data.parse.pdb import parse_pdb
 
@@ -699,6 +699,44 @@ def get_template_records_from_matching(
     return template_records
 
 
+def ligand_atom_names(mol: Mol, what: str = "ligand") -> list[str]:
+    """The name of every atom of a ligand given as SMILES, in atom order.
+
+    Factored out of the parsing below because a ``peptide:`` entity has to name
+    these atoms too: the fragments it hands over as ligands are bonded to its
+    residues, and a bond constraint names its atoms. Two copies of this would
+    be two chances to disagree, and a constraint naming an atom that does not
+    exist is a KeyError deep in the parser.
+    """
+    canonical_order = AllChem.CanonicalRankAtoms(mol)
+    Chem.AssignStereochemistry(mol, force=True, cleanIt=True)
+    stock_names = [
+        atom.GetSymbol().upper() + str(can_idx + 1)
+        for atom, can_idx in zip(mol.GetAtoms(), canonical_order)
+    ]
+    if all(len(n) <= 4 for n in stock_names):  # noqa: PLR2004
+        return stock_names
+
+    # LOCAL PATCH: a two-letter element (CL, BR, FE) whose canonical rank passes
+    # 99 gives a 5-character name, which convert_atom_name cannot pack into its
+    # 4-int tuple. Fall back to per-element numbering in canonical order:
+    # deterministic, unique, and within 4 characters for any realistic ligand.
+    # Same patch as the boltz_original env, so the SMILES arms stay comparable.
+    # The ligand force field is unaffected: map_to() matches the parameter entry
+    # by structure, not by atom name.
+    atom_names: list[str] = [None] * mol.GetNumAtoms()
+    counts: dict[str, int] = {}
+    for i in sorted(range(mol.GetNumAtoms()), key=lambda j: canonical_order[j]):
+        sym = mol.GetAtomWithIdx(i).GetSymbol().upper()
+        counts[sym] = counts.get(sym, 0) + 1
+        atom_names[i] = sym + str(counts[sym])
+    over = [n for n in atom_names if len(n) > 4]  # noqa: PLR2004
+    if over:
+        msg = f"{what} has an atom with a name longer than 4 characters: {over[0]}."
+        raise ValueError(msg)
+    return atom_names
+
+
 def get_mol(ccd: str, mols: dict, moldir: str) -> Mol:
     """Get mol from CCD code.
 
@@ -1350,6 +1388,14 @@ def parse_boltz_schema(  # noqa: C901, PLR0915, PLR0912
     # Disable rdkit warnings
     blocker = rdBase.BlockLogs()  # noqa: F841
 
+    # A peptide: entity is read before anything else looks at the input: it is
+    # one SMILES that has to become a sequence, and what it becomes is entities
+    # this parser already handles -- a protein chain carrying its residues as
+    # non-canonical ones, a ligand for every fragment bonded to no residue, and
+    # a bond constraint for every cross-link. Nothing below this line knows that
+    # peptide: exists. See data/parse/peptide.py.
+    schema = peptide.expand_schema(schema)
+
     # First group items that have the same type, sequence and modifications
     items_to_group = {}
     chain_name_to_entity_type = {}
@@ -1629,39 +1675,7 @@ def parse_boltz_schema(  # noqa: C901, PLR0915, PLR0912
             mol = AllChem.MolFromSmiles(seq)
             mol = AllChem.AddHs(mol)
 
-            # Set atom names
-            canonical_order = AllChem.CanonicalRankAtoms(mol)
-            Chem.AssignStereochemistry(mol, force=True, cleanIt=True)
-            stock_names = [
-                atom.GetSymbol().upper() + str(can_idx + 1)
-                for atom, can_idx in zip(mol.GetAtoms(), canonical_order)
-            ]
-            if all(len(n) <= 4 for n in stock_names):
-                atom_names = stock_names
-            else:
-                # LOCAL PATCH: a two-letter element (CL, BR, FE) whose canonical
-                # rank passes 99 gives a 5-character name, which
-                # convert_atom_name cannot pack into its 4-int tuple. Fall back
-                # to per-element numbering in canonical order: deterministic,
-                # unique, and within 4 characters for any realistic ligand.
-                # Same patch as the boltz_original env, so the SMILES arms stay
-                # comparable. The ligand force field is unaffected: map_to()
-                # matches the parameter entry by structure, not by atom name.
-                atom_names = [None] * mol.GetNumAtoms()
-                counts = {}
-                for i in sorted(range(mol.GetNumAtoms()),
-                                key=lambda j: canonical_order[j]):
-                    sym = mol.GetAtomWithIdx(i).GetSymbol().upper()
-                    counts[sym] = counts.get(sym, 0) + 1
-                    atom_names[i] = sym + str(counts[sym])
-                over = [n for n in atom_names if len(n) > 4]
-                if over:
-                    msg = (
-                        f"{seq} has an atom with a name longer than "
-                        f"4 characters: {over[0]}."
-                    )
-                    raise ValueError(msg)
-            for atom, atom_name in zip(mol.GetAtoms(), atom_names):
+            for atom, atom_name in zip(mol.GetAtoms(), ligand_atom_names(mol, seq)):
                 atom.SetProp("name", atom_name)
 
             success = compute_3d_conformer(mol)
