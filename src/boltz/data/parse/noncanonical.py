@@ -660,7 +660,9 @@ def closest_amino_acid(
     return best[0], best[3], ranking, basis
 
 
-def _assign_names(mol: Chem.Mol, bb: Backbone) -> tuple[list[int], Optional[str]]:
+def _assign_names(
+    mol: Chem.Mol, bb: Backbone, keep_ox: bool = False
+) -> tuple[list[int], Optional[str]]:
     """Name every atom and return the atom order, plus the first side-chain name.
 
     The backbone takes its PDB names, N CA C O, and the hydroxyl takes OXT so a
@@ -703,7 +705,8 @@ def _assign_names(mol: Chem.Mol, bb: Backbone) -> tuple[list[int], Optional[str]
         atom = mol.GetAtomWithIdx(idx)
         atom.SetProp("name", name)
         # parse_ccd_residue reads this on every atom it keeps.
-        atom.SetProp("leaving_atom", "1" if idx == bb.ox else "0")
+        leaving = idx == bb.ox and not keep_ox
+        atom.SetProp("leaving_atom", "1" if leaving else "0")
 
     # The backbone first and in order, because the tokenizer reads atoms 0, 1
     # and 2 as N, CA and C. OXT follows them: it is dropped on parsing, so it
@@ -763,7 +766,13 @@ def build(label: str, spec: dict | str) -> NonCanonicalResidue:
     # skips them when it reads the atoms, so keeping them costs nothing.
     mol = AllChem.AddHs(mol)
     bb = find_backbone(mol, label)
-    order, cb_name = _assign_names(mol, bb)
+    # The hydroxyl is what leaves when a residue enters a chain, so it is
+    # flagged and dropped -- except at the end of the chain, where it does not
+    # leave and is an atom of the molecule like any other. Without keep_ox the
+    # last residue comes out one oxygen short of what the SMILES describes,
+    # which is a real atom of the deposited peptide quietly gone.
+    keep_ox = bool(spec.get("keep_ox"))
+    order, cb_name = _assign_names(mol, bb, keep_ox=keep_ox)
     mol = Chem.RenumberAtoms(mol, order)
 
     # Stereochemistry, with a _CIPRank on every atom.

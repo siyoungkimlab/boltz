@@ -313,6 +313,68 @@ def _prune_shared_rings(
     return notes
 
 
+#: An acyl group on a backbone nitrogen: the carbonyl carbon, its oxygen, and
+#: at most one carbon beyond. Formyl and acetyl, which are caps; nothing longer,
+#: because an N-acyl of any size is not a cap the CCD has a code for.
+_ACYL = {2: "FOR", 3: "ACE"}
+
+
+def _prune_terminal_acyl(
+    mol: Chem.Mol,
+    units: list[tuple[int, int, int, int]],
+    owner: dict[int, int],
+    order: list[int],
+    cyclic: bool,
+) -> list[str]:
+    """Take an N-terminal formyl or acetyl away from the residue. Edits ``owner``.
+
+    ``_claim_atoms`` walks out from the nitrogen as well as from CA, so that an
+    N-methyl stays with the residue it substitutes -- which is right, because a
+    methyl is part of that residue. An acetyl is not: it is a cap, the CCD has a
+    code for it, and a deposition gives it a residue of its own. Left where the
+    walk puts it, the first residue comes out as N-acetyl-leucine rather than
+    leucine with a cap, the chain is one position short of the deposited one,
+    and nothing downstream pairs.
+
+    So it is un-owned here and leaves as a fragment, which :func:`_terminal`
+    recognises and ``expand`` writes as ``[ACE]`` or ``[FOR]``.
+    """
+    if cyclic or not order:
+        return []
+    first = units[order[0]]
+    nitrogen, alpha = first[0], first[1]
+    backbone = {atom for unit in units for atom in unit}
+    for neighbour in mol.GetAtomWithIdx(nitrogen).GetNeighbors():
+        carbon = neighbour.GetIdx()
+        if carbon in backbone or neighbour.GetAtomicNum() != 6:
+            continue
+        rest = [a for a in neighbour.GetNeighbors() if a.GetIdx() != nitrogen]
+        oxygens = [a for a in rest if a.GetAtomicNum() == 8
+                   and mol.GetBondBetweenAtoms(carbon, a.GetIdx()).GetBondTypeAsDouble() == 2]
+        others = [a for a in rest if a.GetAtomicNum() > 1 and a not in oxygens]
+        if len(oxygens) != 1 or len(others) > 1:
+            continue
+        group = {carbon, oxygens[0].GetIdx()}
+        if others:
+            tail = others[0]
+            # Only a terminal carbon: anything further is a chain, not a cap.
+            if tail.GetAtomicNum() != 6 or any(
+                a.GetIdx() != carbon and a.GetAtomicNum() > 1 for a in tail.GetNeighbors()
+            ):
+                continue
+            group.add(tail.GetIdx())
+        if any(a in backbone for a in group):
+            continue
+        for atom in group:
+            owner.pop(atom, None)
+        _ = alpha
+        return [
+            f"the chain begins with an {_ACYL[len(group)].lower()} group, "
+            f"carried as a cap rather than as part of residue 1"
+        ]
+    return []
+
+
 def _fragment_mol(mol: Chem.Mol, group: tuple[int, ...]) -> Optional[Chem.Mol]:
     """One connected group of atoms as a molecule of its own.
 
@@ -407,6 +469,7 @@ def decompose(smiles: str) -> Decomposition:
     notes.extend(order_notes)
     owner = _claim_atoms(mol, units)
     notes.extend(_prune_shared_rings(mol, units, owner, order))
+    notes.extend(_prune_terminal_acyl(mol, units, owner, order, cyclic))
 
     residues: list[Residue] = []
     for position, unit_idx in enumerate(order, start=1):
@@ -775,7 +838,19 @@ def _cross_links(
     return links
 
 
-def _terminal(
+def terminal_of(
+    mol: Chem.Mol, group: tuple[int, ...], decomposition: Decomposition
+) -> Optional[int]:
+    """Which residue a one-atom terminal group hangs off, by position."""
+    carbonyl = {r.backbone[2]: r.index for r in decomposition.residues}
+    for idx in group:
+        for neighbour in mol.GetAtomWithIdx(idx).GetNeighbors():
+            if neighbour.GetIdx() in carbonyl:
+                return carbonyl[neighbour.GetIdx()]
+    return None
+
+
+def _terminal(  # noqa: PLR0911
     mol: Chem.Mol, group: tuple[int, ...], decomposition: Decomposition
 ) -> Optional[str]:
     """What a one-atom fragment hanging off a carbonyl carbon really is.
@@ -785,12 +860,23 @@ def _terminal(
     for a peptide written as a free acid that is the hydroxyl, and for the far
     commoner C-terminal amide it is the nitrogen. Neither is a ligand.
 
-    Returns "acid", "amide", or None if the fragment is a molecule in its own
-    right. The hydroxyl is dropped: every residue is capped back into a free
+    Returns "acid", "amide", the cap's code for an N-terminal acyl, or None if
+    the fragment is a molecule in its own right. The hydroxyl is dropped: every residue is capped back into a free
     acid anyway, and its OXT is flagged as leaving, which is what boltz does
     with a protein C-terminus regardless. The amide becomes an NH2 cap, which
     is what it is.
     """
+    if len(group) in _ACYL:
+        # An acyl group _prune_terminal_acyl took off the first nitrogen.
+        nitrogens = {r.backbone[0] for r in decomposition.residues}
+        attached = {
+            n.GetIdx()
+            for idx in group
+            for n in mol.GetAtomWithIdx(idx).GetNeighbors()
+            if n.GetIdx() not in group
+        }
+        if attached <= nitrogens and len(attached) == 1:
+            return _ACYL[len(group)]
     if len(group) != 1:
         return None
     atom = mol.GetAtomWithIdx(group[0])
@@ -874,6 +960,14 @@ def expand(
         for position in (link[0], link[2])
     }
 
+    # Which residues end in a free acid: their hydroxyl stays, because at the
+    # end of a chain nothing leaves. Read before the residues are built, since
+    # it changes how one of them is built.
+    acid_at: set[Optional[int]] = set()
+    for group in decomposition.ligands:
+        if _terminal(mol, group, decomposition) == "acid":
+            acid_at.add(terminal_of(mol, group, decomposition))
+
     units: list[str] = []
     noncanonical: dict[str, dict] = {}
     builds: dict[int, nc.NonCanonicalResidue] = {}
@@ -887,7 +981,7 @@ def expand(
         # side chain is a canonical one, because the constraint has to name the
         # atom the link lands on and these are the atoms this module named. A
         # CCD residue's names would have to be inferred all over again.
-        if residue.index not in linked:
+        if residue.index not in linked and residue.index not in acid_at:
             plain = _plain_residue(residue, letter)
             if plain is not None:
                 units.append(plain)
@@ -905,6 +999,8 @@ def expand(
 
         label = f"X{residue.index}"
         entry = {"smiles": residue.smiles, "parent": letter}
+        if residue.index in acid_at:
+            entry["keep_ox"] = True
         try:
             builds[residue.index] = nc.build(label, dict(entry))
         except nc.NonCanonicalError as exc:
@@ -930,10 +1026,15 @@ def expand(
         kind = _terminal(mol, group, decomposition)
         if kind == "acid":
             continue
-        if kind == "amide":
-            units.append("NH2")
-            table.append((_written("NH2"), "X", 1, "the chain ends in an amide: a cap"))
-            continue
+        # A terminal acyl or amide is a cap chemically, and BUILTIN_CAPS has a
+        # code for each -- but those codes are CCD components, and a peptide:
+        # entity is given nothing but a SMILES. Writing [ACE] here would put the
+        # CCD's three atoms in the structure instead of the three the SMILES
+        # describes, which is a different molecule arriving by the back door. So
+        # a cap leaves as what it is: a fragment of the given molecule, handed
+        # over as a ligand with a bond to the residue it caps, exactly as a
+        # staple is. The codes stay available to a sequence written by hand,
+        # where asking for a component is the point.
         fragment = _fragment_mol(mol, group)
         if fragment is None:
             msg = (
