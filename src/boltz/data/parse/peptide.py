@@ -959,6 +959,21 @@ def expand(
         for link in _cross_links(mol, decomposition)
         for position in (link[0], link[2])
     }
+    # A fragment bonds into a residue too -- a staple that was held out of a
+    # shared ring, a cap. If that lands anywhere but the backbone, the residue
+    # has to stay as its own atoms so the bond can name one.
+    owner_of_atom = {
+        atom: residue.index
+        for residue in decomposition.residues
+        for atom in residue.atoms
+    }
+    unowned = set(range(mol.GetNumAtoms())) - set(owner_of_atom)
+    backbone_atoms = {a for r in decomposition.residues for a in r.backbone}
+    for bond in mol.GetBonds():
+        ends = (bond.GetBeginAtomIdx(), bond.GetEndAtomIdx())
+        for atom, other in (ends, ends[::-1]):
+            if atom in owner_of_atom and other in unowned and atom not in backbone_atoms:
+                linked.add(owner_of_atom[atom])
 
     # Which residues end in a free acid: their hydroxyl stays, because at the
     # end of a chain nothing leaves. Read before the residues are built, since
@@ -1075,10 +1090,23 @@ def expand(
 
     names_in: dict[int, dict[int, str]] = {}
 
+    #: N, CA, C, O of each residue by position, which are named the same in a
+    #: residue built here and in one the CCD supplies.
+    backbone_names = {
+        (residue.index, atom): name
+        for residue in decomposition.residues
+        for atom, name in zip(residue.backbone, ("N", "CA", "C", "O"))
+    }
+
     def named(position: int, atom: int) -> Optional[str]:
         """The atom's name in residue ``position``, or None if it has none."""
         if position not in builds:
-            return None
+            # A residue written as a plain letter is built from the canonical
+            # template, so this module never named its atoms -- but a cap or a
+            # link that lands on its backbone needs no inference: N, CA, C and O
+            # are those atoms in any residue. Anything else on such a residue
+            # cannot be named, and the bond is declined rather than guessed.
+            return backbone_names.get((position, atom))
         if position not in names_in:
             names_in[position] = _atom_names(
                 mol, decomposition.residues[position - 1], builds[position]
