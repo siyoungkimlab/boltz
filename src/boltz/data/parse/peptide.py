@@ -582,6 +582,49 @@ def _parent(
     return from_boonza or mine
 
 
+#: Positions per block of the written-over-aligned view. Twenty keeps a block
+#: inside a terminal: the widest column a residue needs is six characters.
+_BLOCK = 20
+
+
+def _written(unit: str) -> str:
+    """One residue as the sequence spells it.
+
+    A built-in name is written bare, which is what it is for: ``dA`` and ``pS``
+    cannot be read as two residues, a lower-case letter being no amino acid.
+    Everything else is bracketed, including a label short enough to read bare:
+    ``X1`` beside ``[X10]`` in one sequence looks like a different kind of thing.
+    """
+    if len(unit) == 1 or unit in nc.BUILTIN_RESIDUES:
+        return unit
+    return f"[{unit}]"
+
+
+def _columns(units: list[str], aligned: str) -> list[str]:
+    """The sequence as written above the sequence as aligned, column by column.
+
+    The two strings are not the same length -- a label is several characters and
+    its parent is one -- so printed one under the other they line up nowhere and
+    invite exactly the wrong reading. One column per residue is the point of
+    showing them together.
+    """
+    written = [_written(unit) for unit in units]
+    lines: list[str] = []
+    for start in range(0, len(written), _BLOCK):
+        block = range(start, min(start + _BLOCK, len(written)))
+        cells = [
+            (str(index + 1), written[index], aligned[index]) for index in block
+        ]
+        widths = [max(len(a), len(b), len(c)) for a, b, c in cells]
+        for row, label in enumerate(("pos", "written", "aligned")):
+            packed = " ".join(
+                cell[row].rjust(width) for cell, width in zip(cells, widths)
+            )
+            lines.append(f"  {label:>7}  {packed}")
+        lines.append("")
+    return lines[:-1]
+
+
 def _aligned(units: list[str], noncanonical: dict[str, dict]) -> str:
     """The sequence an MSA is searched with: every label is its parent.
 
@@ -849,7 +892,7 @@ def expand(
                 units.append(plain)
                 table.append(
                     (
-                        plain,
+                        _written(plain),
                         letter,
                         len(residue.atoms),
                         "identical to the free amino acid"
@@ -877,7 +920,7 @@ def expand(
             continue
         units.append(label)
         noncanonical[label] = entry
-        table.append((f"[{label}]", letter, len(residue.atoms), basis))
+        table.append((_written(label), letter, len(residue.atoms), basis))
 
     # The fragments first: one of them may be a C-terminal amide, which is a
     # cap and so belongs in the sequence before it is written out.
@@ -888,7 +931,7 @@ def expand(
             continue
         if kind == "amide":
             units.append("NH2")
-            table.append(("[NH2]", "X", 1, "the chain ends in an amide: a cap"))
+            table.append((_written("NH2"), "X", 1, "the chain ends in an amide: a cap"))
             continue
         fragment = _fragment_mol(mol, group)
         if fragment is None:
@@ -900,9 +943,7 @@ def expand(
             raise nc.NonCanonicalError(msg)
         fragments.append((group, Chem.MolToSmiles(fragment), fragment))
 
-    sequence = "".join(
-        unit if len(unit) <= 2 else f"[{unit}]" for unit in units  # noqa: PLR2004
-    )
+    sequence = "".join(_written(unit) for unit in units)
 
     protein: dict = {"id": spec["id"], "sequence": sequence}
     if noncanonical:
@@ -1007,10 +1048,13 @@ def expand(
            if len(units) > len(decomposition.residues) else "")
         + f") read from {decomposition.n_atoms} atoms"
         + (", cyclic" if protein.get("cyclic") else ""),
-        f"written as   {sequence}",
-        f"aligned as   {aligned}"
-        + ("   (this is the sequence the MSA is searched with)"),
+        f"sequence   {sequence}",
+        f"MSA        {aligned}   (what the MSA is searched with)",
         "",
+        # Column by column only when the two differ. For a peptide that is
+        # entirely canonical amino acids they are the same string, and showing
+        # it twice says nothing.
+        *([*_columns(units, aligned), ""] if sequence != aligned else []),
         f"  {'pos':>4}  {'as written':<12} {'typed':<5} {'atoms':>5}  how it was named",
     ]
     report += [
