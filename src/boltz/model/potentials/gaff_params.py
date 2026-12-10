@@ -175,8 +175,8 @@ def missing(smiles: str, ligand_ff: str | None = None, why: str | None = None) -
     this = Path(__file__).name
     msg = (
         f"--sampler {lf} cannot steer ligand {smiles!r}: {why}. Nothing of {lf} "
-        "would be applied to it. Either (a) install the ligand-ff extra (boonza) "
-        "and AmberTools (conda) in this environment, or point "
+        "would be applied to it. Either (a) install boonza and AmberTools "
+        "(conda) in this environment, or point "
         f"{PYTHON_ENV} at a python that has them, so it is parameterized on the fly; "
         f"(b) parameterize it where they are installed -- python {this} "
         f"--ligand-ff {lf} --out ligand.json 'SMILES' -- and pass the file with "

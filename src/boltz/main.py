@@ -1365,8 +1365,9 @@ def cli() -> None:
          "PoseBusters/bond-length/bond-angle (which override a ligand force "
          "field), the force field's own bond, angle, 1-4, nonbonded and torsion "
          "terms, Langevin guidance, 5 particles per sample and one global "
-         "resampling group. GAFF2 and OpenFF need parameters from boonza "
-         "(pip install -e '.[ligand-ff]'); MMFF is typed by RDKit.",
+         "resampling group. GAFF2 and OpenFF need AM1-BCC charges, so the "
+         "environment that warms the parameter cache also needs AmberTools "
+         "(conda); MMFF is typed by RDKit.",
 )
 @click.option(
     "-S",
